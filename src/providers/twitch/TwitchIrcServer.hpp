@@ -8,6 +8,7 @@
 #include "common/Channel.hpp"
 #include "common/Common.hpp"
 #include "providers/irc/IrcConnection2.hpp"
+#include "providers/twitch/ChatColorCycler.hpp"
 #include "providers/twitch/TwitchReadConnectionPool.hpp"
 #include "util/CancellationToken.hpp"
 #include "util/RatelimitBucket.hpp"
@@ -240,6 +241,7 @@ private:
     // used for rainbow color usernames
     std::map<QString, int> rainbowHue;
     std::map<QString, int> nonPrimeColorsIndex;
+    ChatColorCycler chatColorCycler_;
 
     QSet</* login */ QString> moderatedChannels;
     ScopedCancellationToken moderatedChannelFetchToken;

@@ -45,6 +45,8 @@
 
 using TimeoutButton = std::pair<QString, int>;
 
+class QJsonObject;
+
 namespace chatterino {
 
 class Args;
@@ -132,6 +134,12 @@ enum class SplitMpsWindow : std::uint8_t {
     Seconds10,
 };
 
+enum class ChatColorCycleMode : std::uint8_t {
+    InOrder,
+    Random,
+    Rainbow,
+};
+
 enum class TwitchReadConnectionMode : uint8_t {
     Authenticated,
     Anonymous,
@@ -211,6 +219,21 @@ constexpr std::optional<std::string_view> qmagicenumDisplayName(
     return {};
 }
 
+constexpr std::optional<std::string_view> qmagicenumDisplayName(
+    ChatColorCycleMode value) noexcept
+{
+    switch (value)
+    {
+        case ChatColorCycleMode::InOrder:
+            return "In order";
+        case ChatColorCycleMode::Random:
+            return "Random";
+        case ChatColorCycleMode::Rainbow:
+            return "Rainbow (Turbo/Prime)";
+    }
+    return {};
+}
+
 constexpr int splitMpsWindowSeconds(SplitMpsWindow window) noexcept
 {
     switch (window)
@@ -278,6 +301,9 @@ public:
 
     void saveSnapshot();
     void restoreSnapshot();
+
+    /// Returns the current value of every registered setting, keyed by path
+    QJsonObject registeredValues() const;
 
     void disableSave();
 
@@ -863,7 +889,6 @@ public:
     BoolSetting watchingTabLiveSound = {"/misc/watchingTabLiveSound", false};
     BoolSetting useBotLimitsMessage = {"/misc/botLimitsMessage", false};
     BoolSetting useBotLimitsJoin = {"/misc/botLimitsJoin", false};
-    BoolSetting betaUpdates = {"/misc/beta", false};
     BoolSetting abnormalNonceDetection = {"/misc/abnormalNonceDetection",
                                           false};
     BoolSetting normalNonceDetection = {"/misc/normalNonceDetection", false};
@@ -874,11 +899,14 @@ public:
     QStringSetting mobileNewColor = {"/misc/mobileNewColor", "#3F25D300"};
     BoolSetting clientDetectionIcon = {"/misc/clientDetectionIcon", false};
     BoolSetting fakeWebChat = {"/misc/fakeWebChat", false};
+    BoolSetting searchFiltersPanelOpen = {"/misc/searchFiltersPanelOpen",
+                                          false};
 #ifdef Q_OS_LINUX
     BoolSetting useKeyring = {"/misc/useKeyring", true};
 #endif
 
-    QStringSetting currentVersion = {"/misc/currentVersion", ""};
+    /// Used to offer the changelog after an update
+    IntSetting lastSeenBuild = {"/leafyrino/lastSeenBuild", 0};
     IntSetting overlayKnowledgeLevel = {"/misc/overlayKnowledgeLevel", 0};
 
     BoolSetting loadTwitchMessageHistoryOnConnect = {
@@ -968,6 +996,10 @@ public:
     BoolSetting showTitleInLiveMessage = {
         "/extraChannels/live/showTitle",
         false,
+    };
+    BoolSetting showStreamChangeMessages = {
+        "/leafyrino/showStreamChangeMessages",
+        true,
     };
 
     /// UI
@@ -1143,6 +1175,8 @@ public:
         "/moltorino/channelPoints/returnToListAfterRedeem", false};
     BoolSetting enableGigantifyEmotes{
         "/moltorino/channelPoints/enableGigantifyEmotes", true};
+    BoolSetting enableFfzGiantEmotes{
+        "/leafyrino/channelPoints/enableFfzGiantEmotes", true};
 
     /// Banner content text scales. These intentionally do not scale banner
     /// chrome, icons, timers, or progress bars.
@@ -1271,6 +1305,17 @@ public:
                                        true};
     BoolSetting showSupibotCommandAliases{
         "/leafyrino/showSupibotCommandAliases", true};
+    BoolSetting cycleChatColor{"/leafyrino/chatColorCycle/enabled", false};
+    EnumStringSetting<ChatColorCycleMode> chatColorCycleMode{
+        "/leafyrino/chatColorCycle/mode", ChatColorCycleMode::InOrder};
+    // twitch color names and custom hex colors, in cycle order. the default
+    // is every twitch color sorted by hue, which the colors dialog relies on
+    ChatterinoSetting<QStringList> chatColorCycleColors{
+        "/leafyrino/chatColorCycle/colors",
+        {"firebrick", "red", "coral", "orange_red", "chocolate", "golden_rod",
+         "yellow_green", "green", "sea_green", "spring_green", "cadet_blue",
+         "dodger_blue", "blue", "blue_violet", "hot_pink"},
+    };
     BoolSetting hideUnavailableModCommands{
         "/moltorino/hideUnavailableModCommands", true};
     BoolSetting showFollowButtonInSplitHeader{
