@@ -1264,6 +1264,7 @@ void TwitchIrcServer::onMessageSendRequested(
         }
     }
     sent = true;
+    this->chatColorCycler_.onMessageSent(channel);
 }
 
 
@@ -1406,6 +1407,7 @@ if (getSettings()->rainbowMessages)
     }
     }
     sent = true;
+    this->chatColorCycler_.onMessageSent(channel);
 }
 
 const IndirectChannel &TwitchIrcServer::getWatchingChannel() const

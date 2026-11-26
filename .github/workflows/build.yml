@@ -38,6 +38,7 @@ jobs:
     name: "Build Ubuntu ${{ matrix.os }}, Qt ${{ matrix.qt-version }}"
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-22.04
@@ -154,6 +155,8 @@ jobs:
             -DCHATTERINO_NIGHTLY_BUILD=${{ steps.build-type.outputs.NIGHTLY_BUILD }} \
             -DFORCE_JSON_GENERATION=Off \
             -DCHATTERINO_PLUGINS=${{ case(matrix.plugins, 'On', 'Off') }} \
+            -DSKIP_LUA_DEFINITIONS_GENERATION=${{matrix.os == 'ubuntu-20.04' && 'On' || 'Off'}} \
+            -DFORCE_LUA_DEFINITIONS_GENERATION=${{matrix.os != 'ubuntu-20.04' && 'On' || 'Off'}} \
             ..
           cmake --build . -j"$(nproc)"
 
@@ -189,17 +192,94 @@ jobs:
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:kde-6.10
       options: --privileged
+    env:
+      FLATPAK_APP_ID: com.leafyzito.leafyrino
+      FLATPAK_REPO_URL: https://leafyzito.github.io/leafyrino/
+      FLATPAK_RUNTIME_REPO: https://dl.flathub.org/repo/flathub.flatpakrepo
+      # nightlies are signed and published to the Flatpak repo on GitHub Pages
+      PUBLISH_FLATPAK_REPO: ${{ github.event_name == 'push' && github.ref == 'refs/heads/leafyrino' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           submodules: recursive
           fetch-depth: 0 # tag access
           persist-credentials: false
+
+      - name: Import signing key
+        id: gpg
+        if: env.PUBLISH_FLATPAK_REPO == 'true'
+        run: |
+          if [ -z "$FLATPAK_GPG_KEY" ]; then
+            echo "::error::The FLATPAK_GPG_KEY secret is missing"
+            exit 1
+          fi
+          gpg --batch --import <<< "$FLATPAK_GPG_KEY"
+          fingerprint=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ { print $10; exit }')
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+        env:
+          FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_GPG_KEY }}
+        shell: bash
+
       - uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6.8
         with:
-          bundle: chatterino.flatpak
           manifest-path: .CI/com.chatterino.chatterino.yml
           cache-key: flatpak-builder-${{ github.sha }}
+          gpg-sign: ${{ steps.gpg.outputs.fingerprint }}
+          # bundled below, so the bundle can point at the Flatpak repo
+          build-bundle: false
+
+      - name: Bundle
+        run: |
+          args=(--arch=x86_64 --runtime-repo="$FLATPAK_RUNTIME_REPO")
+          if [ -n "$GPG_FINGERPRINT" ]; then
+            # lets `flatpak update` update installs made from the bundle
+            gpg --export "$GPG_FINGERPRINT" > leafyrino.gpg
+            args+=(--repo-url="$FLATPAK_REPO_URL" --gpg-keys=leafyrino.gpg)
+          fi
+          flatpak build-bundle "${args[@]}" repo leafyrino.flatpak "$FLATPAK_APP_ID" master
+        env:
+          GPG_FINGERPRINT: ${{ steps.gpg.outputs.fingerprint }}
+        shell: bash
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Leafyrino-x86_64.flatpak
+          path: leafyrino.flatpak
+
+      - name: Prepare Flatpak repo
+        if: env.PUBLISH_FLATPAK_REPO == 'true'
+        run: |
+          # GitHub Pages sometimes answers 503 for missing files, which breaks
+          # installs when the delta index Flatpak asks for doesn't exist
+          flatpak build-update-repo --gpg-sign="$GPG_FINGERPRINT" --title=Leafyrino --default-branch=master \
+            --generate-static-deltas repo
+          key=$(base64 -w0 leafyrino.gpg)
+          cat > repo/leafyrino.flatpakref <<EOF
+          [Flatpak Ref]
+          Name=$FLATPAK_APP_ID
+          Branch=master
+          Title=Leafyrino
+          Url=$FLATPAK_REPO_URL
+          SuggestRemoteName=leafyrino
+          RuntimeRepo=$FLATPAK_RUNTIME_REPO
+          IsRuntime=false
+          GPGKey=$key
+          EOF
+          cat > repo/leafyrino.flatpakrepo <<EOF
+          [Flatpak Repo]
+          Title=Leafyrino
+          Url=$FLATPAK_REPO_URL
+          GPGKey=$key
+          EOF
+        env:
+          GPG_FINGERPRINT: ${{ steps.gpg.outputs.fingerprint }}
+        shell: bash
+
+      # deployed by deploy-flatpak-repo once the release is out
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        if: env.PUBLISH_FLATPAK_REPO == 'true'
+        with:
+          path: repo/
 
   # MARK: Main build
   build:
@@ -268,7 +348,7 @@ jobs:
 
       - name: Install Qt6
         if: startsWith(matrix.qt-version, '6.')
-        uses: jurplel/install-qt-action@a9c63c7c123f3069cff414e7e482d95dfa9d8125 # v4.4.1
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           cache: true
           cache-key-prefix: ${{ runner.os }}-QtCache-${{ matrix.qt-version }}-v2
@@ -286,7 +366,7 @@ jobs:
 
       - name: Setup sccache (Windows)
         # sccache v0.7.4
-        uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
+        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
         if: runner.os == 'Windows' || runner.os == 'macOS'
         with:
           variant: ${{ case(runner.os == 'Windows', 'sccache', 'ccache') }}
@@ -516,6 +596,8 @@ jobs:
         name: Download artifacts
         with:
           path: release-artifacts/
+          # the Flatpak repo goes to GitHub Pages, not the release
+          pattern: "!github-pages"
           merge-multiple: true
 
       - name: Rename artifacts
@@ -561,6 +643,21 @@ jobs:
           git tag -f nightly-build
           git push -f origin nightly-build
         shell: bash
+
+  # MARK: Flatpak repo
+  deploy-flatpak-repo:
+    needs: [create-release]
+    runs-on: ubuntu-latest
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/leafyrino')
+    permissions:
+      pages: write # deploy the repo
+      id-token: write # required by deploy-pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: deployment
 
   # MARK: Collect
   collect:

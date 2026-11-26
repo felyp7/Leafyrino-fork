@@ -10,13 +10,12 @@
 #include "controllers/accounts/AccountController.hpp"
 #include "controllers/hotkeys/HotkeyCategory.hpp"
 #include "controllers/hotkeys/HotkeyController.hpp"
-#include "singletons/Resources.hpp"
 #include "singletons/Settings.hpp"
 #include "singletons/StreamerMode.hpp"
 #include "singletons/Theme.hpp"
 #include "singletons/WindowManager.hpp"
 #include "widgets/buttons/DrawnButton.hpp"
-// #include "widgets/buttons/InitMoltorinoUpdateButton.hpp"
+#include "widgets/buttons/InitUpdateButton.hpp"
 #include "widgets/buttons/PixmapButton.hpp"
 #include "widgets/buttons/SvgButton.hpp"
 #include "widgets/dialogs/SettingsDialog.hpp"
@@ -1684,20 +1683,24 @@ void SplitNotebook::addCustomButtons()
     });
 
     // updates
-    // auto *updateBtn = this->addCustomButton<SvgButton>(SvgButton::Src{
-    //     .dark = ":/buttons/update-darkMode.svg",
-    //     .light = ":/buttons/update-lightMode.svg",
-    // });
-    //
-    // initMoltorinoUpdateButton(
-    //     *updateBtn,
-    //     [this] {
-    //         this->performLayout(false);
-    //     },
-    //     this->signalHolder_);
+    auto *updateBtn = this->addCustomButton<SvgButton>(SvgButton::Src{
+        .dark = ":/buttons/update-darkMode.svg",
+        .light = ":/buttons/update-lightMode.svg",
+    });
+
+    initUpdateButton(
+        *updateBtn,
+        [this] {
+            this->performLayout(false);
+        },
+        this->signalHolder_);
 
     // streamer mode
-    this->streamerModeIcon_ = this->addCustomButton<PixmapButton>();
+    this->streamerModeIcon_ = this->addCustomButton<SvgButton>(SvgButton::Src{
+        .dark = ":/buttons/streamerModeEnabledDark.svg",
+        .light = ":/buttons/streamerModeEnabledLight.svg",
+    });
+
     QObject::connect(this->streamerModeIcon_, &Button::leftClicked, [this] {
         getApp()->getWindows()->showSettingsDialog(
             this, SettingsDialogPreference::StreamerMode);
@@ -1714,19 +1717,6 @@ void SplitNotebook::updateStreamerModeIcon()
     if (this->streamerModeIcon_ == nullptr)
     {
         return;
-    }
-    // A duplicate of this code is in Window class
-    // That copy handles the TitleBar icon in Window (main window on Windows)
-    // This one is the one near splits (on linux and mac or non-main windows on Windows)
-    if (getTheme()->isLightTheme())
-    {
-        this->streamerModeIcon_->setPixmap(
-            getResources().buttons.streamerModeEnabledLight);
-    }
-    else
-    {
-        this->streamerModeIcon_->setPixmap(
-            getResources().buttons.streamerModeEnabledDark);
     }
 
     auto oldVisibility = this->streamerModeIcon_->isVisible();
