@@ -4,11 +4,21 @@ name: Build
 on:
   push:
     branches:
-      - chatterino7
+      - leafyrino
       - "bugfix-release/**"
       - "release/*"
   pull_request:
   workflow_dispatch:
+    inputs:
+      buildType:
+        description: "Build type"
+        required: true
+        type: choice
+        default: "auto"
+        options:
+          - auto
+          - nightly
+          - stable
   merge_group:
 
 concurrency:
@@ -16,24 +26,22 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  C2_ENABLE_LTO: ${{ github.ref == 'refs/heads/chatterino7' || startsWith(github.ref, 'refs/heads/bugfix-release') || startsWith(github.ref, 'refs/heads/release/')}}
+  C2_ENABLE_LTO: ${{ github.ref == 'refs/heads/leafyrino' || startsWith(github.ref, 'refs/heads/bugfix-release') || startsWith(github.ref, 'refs/heads/release/')}}
   CHATTERINO_REQUIRE_CLEAN_GIT: On
-  CONAN_VERSION: 2.11.0
+  CHATTERINO_BUILD_TYPE: ${{ case(inputs.buildType != '', inputs.buildType, 'auto') }}
+  CONAN_VERSION: 2.28.1
+  C2_APP_EXECUTABLE: Leafyrino
+  C2_APP_BUNDLE: Leafyrino.app
 
 jobs:
-  build-ubuntu-docker:
-    # Our Ubuntu builds are built using Docker images that have been pre-published.
-    # This speeds up builds for us since we do some pre-building of packages that takes a long time
-    # However, this means if you need to add a dependency to the build, you'll need to do that
-    # in the https://github.com/Chatterino/docker repository first.
-    name: "Build Ubuntu in Docker"
-    runs-on: ubuntu-latest
-    container: ${{ matrix.container }}
+  build-ubuntu:
+    name: "Build Ubuntu ${{ matrix.os }}, Qt ${{ matrix.qt-version }}"
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-22.04
-            container: ghcr.io/chatterino/chatterino2-build-ubuntu-22.04:latest
             qt-version: 6.7.2
             force-lto: false
             skip-artifact: false
@@ -42,50 +50,101 @@ jobs:
             build-deb: true
             plugins: true
           - os: ubuntu-24.04
-            container: ghcr.io/chatterino/chatterino2-build-ubuntu-24.04:latest
-            qt-version: 6.7.2
+            qt-version: 6.9.3
             force-lto: false
             skip-artifact: false
             skip-crashpad: false
             build-appimage: false
             build-deb: true
             plugins: true
-          - os: ubuntu-24.04
-            container: ghcr.io/chatterino/chatterino2-build-ubuntu-24.04:latest
-            qt-version: 6.7.2
+          - os: ubuntu-26.04
+            qt-version: 6.9.3
             force-lto: false
             skip-artifact: false
             skip-crashpad: false
-            build-deb: false
-            plugins: false
+            build-appimage: false
+            build-deb: true
+            plugins: true
     env:
       C2_ENABLE_LTO: ${{ matrix.force-lto }}
       C2_ENABLE_CRASHPAD: ${{ matrix.skip-crashpad == false }}
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ case(github.event_name == 'pull_request', github.event.pull_request.head.sha, '') }} # checkout pull request HEAD if PR triggered this job
           submodules: recursive
           fetch-depth: 0 # allows for tags access
+          persist-credentials: false
 
-      - name: Fix git permission error
+      - name: Install system dependencies
         run: |
-          git config --global --add safe.directory '*'
+          sudo apt-get update
+          PACKAGES="cmake g++ git pkg-config libboost-dev libnotify-dev libssl-dev libsecret-1-dev hunspell libhunspell-dev file fuse libfuse2 patchelf"
+          if [ "${{ matrix.os }}" = "ubuntu-24.04" ] || [ "${{ matrix.os }}" = "ubuntu-26.04" ]; then
+            PACKAGES="$PACKAGES libboost-json-dev"
+          fi
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $PACKAGES
 
-      - name: Install Python and libclang (24.04)
-        if: matrix.os == 'ubuntu-24.04'
+      - name: Cache Boost (Ubuntu 22.04)
+        if: matrix.os == 'ubuntu-22.04'
+        uses: actions/cache@v4
+        id: boost-cache
+        with:
+          path: ~/boost-1.83.0
+          key: boost-1.83.0-ubuntu-22.04-v1
+
+      - name: Install Boost with JSON (Ubuntu 22.04)
+        if: matrix.os == 'ubuntu-22.04' && steps.boost-cache.outputs.cache-hit != 'true'
         run: |
-          sudo apt update
-          sudo DEBIAN_FRONTEND=noninteractive apt -y --no-install-recommends install \
-            python3 python3-venv clang-18 clang-format-18 libclang-18-dev
-          echo "LIBCLANG_LIBRARY_FILE=/usr/lib/x86_64-linux-gnu/libclang-18.so" >> "$GITHUB_ENV"
-          sudo update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-18 42
-          sudo update-alternatives --install /usr/bin/clang-format clang-format /usr/bin/clang-format-18 42
+          BOOST_VER=1.83.0
+          BOOST_PREFIX="$HOME/boost-${BOOST_VER}"
+          BUILD_DIR="$(mktemp -d)"
+          cd "$BUILD_DIR"
+          wget -q "https://archives.boost.io/release/${BOOST_VER}/source/boost_1_83_0.tar.gz"
+          tar xf boost_1_83_0.tar.gz
+          cd boost_1_83_0
+          ./bootstrap.sh --prefix="${BOOST_PREFIX}"
+          ./b2 install --with-json --prefix="${BOOST_PREFIX}" -j"$(nproc)"
+
+      - name: Install Qt6
+        uses: jurplel/install-qt-action@v4.3.1
+        with:
+          cache: true
+          cache-key-prefix: ${{ runner.os }}-QtCache-${{ matrix.qt-version }}-v2
+          modules: qtimageformats qtcharts
+          version: ${{ matrix.qt-version }}
+
+      - name: Determine build type
+        id: build-type
+        shell: bash
+        run: |
+          if [ "${CHATTERINO_BUILD_TYPE}" = "auto" ]; then
+            if git describe --exact-match --match 'v*'; then
+              echo "Auto - found release tag format"
+              echo "NIGHTLY_BUILD=Off" >> "$GITHUB_OUTPUT"
+            else
+              echo "Auto - did not find release tag format"
+              echo "NIGHTLY_BUILD=On" >> "$GITHUB_OUTPUT"
+            fi
+          elif [ "${CHATTERINO_BUILD_TYPE}" = "nightly" ]; then
+            echo "Override to nightly"
+            echo "NIGHTLY_BUILD=On" >> "$GITHUB_OUTPUT"
+          elif [ "${CHATTERINO_BUILD_TYPE}" = "stable" ]; then
+            echo "Override to stable"
+            echo "NIGHTLY_BUILD=Off" >> "$GITHUB_OUTPUT"
+          else
+            echo "Error: no build type variable set"
+            exit 1
+          fi
 
       - name: Build
         run: |
           mkdir build
           cd build
+          if [ "${{ matrix.os }}" = "ubuntu-22.04" ]; then
+            export CMAKE_PREFIX_PATH="$HOME/boost-1.83.0${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+          fi
           CXXFLAGS=-fno-sized-deallocation cmake \
             -DCMAKE_INSTALL_PREFIX=appdir/usr/ \
             -DCMAKE_BUILD_TYPE=Release \
@@ -93,18 +152,13 @@ jobs:
             -DUSE_PRECOMPILED_HEADERS=OFF \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=On \
             -DCHATTERINO_LTO="$C2_ENABLE_LTO" \
-            -DCMAKE_PREFIX_PATH="$Qt6_DIR/lib/cmake" \
-            -DCHATTERINO_STATIC_QT_BUILD=On \
-            -DFORCE_JSON_GENERATION=${{matrix.os == 'ubuntu-24.04' && 'On' || 'Off'}} \
-            -DCHATTERINO_PLUGINS=${{ matrix.plugins && 'On' || 'Off' }} \
+            -DCHATTERINO_NIGHTLY_BUILD=${{ steps.build-type.outputs.NIGHTLY_BUILD }} \
+            -DFORCE_JSON_GENERATION=Off \
+            -DCHATTERINO_PLUGINS=${{ case(matrix.plugins, 'On', 'Off') }} \
+            -DSKIP_LUA_DEFINITIONS_GENERATION=${{matrix.os == 'ubuntu-20.04' && 'On' || 'Off'}} \
+            -DFORCE_LUA_DEFINITIONS_GENERATION=${{matrix.os != 'ubuntu-20.04' && 'On' || 'Off'}} \
             ..
-          make -j"$(nproc)"
-
-      - name: Check generated sources
-        if: matrix.os == 'ubuntu-24.04'
-        run: |
-          git add -N lib/twitch-eventsub-ws/include lib/twitch-eventsub-ws/src
-          git --no-pager diff --exit-code lib/twitch-eventsub-ws/include lib/twitch-eventsub-ws/src
+          cmake --build . -j"$(nproc)"
 
       - name: Package - AppImage (Ubuntu)
         if: matrix.build-appimage
@@ -114,10 +168,10 @@ jobs:
 
       - name: Upload artifact - AppImage (Ubuntu)
         if: matrix.build-appimage
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: Chatterino-x86_64-Qt-${{ matrix.qt-version }}.AppImage
-          path: build/Chatterino-x86_64.AppImage
+          name: Leafyrino-x86_64-Qt-${{ matrix.qt-version }}.AppImage
+          path: build/Leafyrino-x86_64.AppImage
 
       - name: Package - .deb (Ubuntu)
         if: matrix.build-deb
@@ -127,43 +181,130 @@ jobs:
 
       - name: Upload artifact - .deb (Ubuntu)
         if: matrix.build-deb
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Chatterino-${{ matrix.os }}-Qt-${{ matrix.qt-version }}.deb
+          name: Chatterino-${{ matrix.os }}.deb
           path: build/Chatterino-${{ matrix.os }}-x86_64.deb
 
-  build-flatpak:
-    runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:kde-6.8
-      options: --privileged
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          submodules: recursive
-          fetch-depth: 0 # tag access
-      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
-        with:
-          bundle: chatterino.flatpak
-          manifest-path: .CI/com.chatterino.chatterino.yml
-          cache-key: flatpak-builder-${{ github.sha }}
+  # MARK: Flatpak
+  # build-flatpak:
+  #   runs-on: ubuntu-latest
+  #   container:
+  #     image: ghcr.io/flathub-infra/flatpak-github-actions:kde-6.10
+  #     options: --privileged
+  #   env:
+  #     FLATPAK_APP_ID: com.leafyzito.leafyrino
+  #     FLATPAK_REPO_URL: https://leafyzito.github.io/leafyrino/
+  #     FLATPAK_RUNTIME_REPO: https://dl.flathub.org/repo/flathub.flatpakrepo
+  #     # nightlies are signed and published to the Flatpak repo on GitHub Pages
+  #     PUBLISH_FLATPAK_REPO: ${{ github.event_name == 'push' && github.ref == 'refs/heads/leafyrino' }}
+  #   steps:
+  #     - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+  #       with:
+  #         submodules: recursive
+  #         fetch-depth: 0 # tag access
+  #         persist-credentials: false
+  #
+  #     - name: Import signing key
+  #       id: gpg
+  #       if: env.PUBLISH_FLATPAK_REPO == 'true'
+  #       run: |
+  #         if [ -z "$FLATPAK_GPG_KEY" ]; then
+  #           echo "::error::The FLATPAK_GPG_KEY secret is missing"
+  #           exit 1
+  #         fi
+  #         gpg --batch --import <<< "$FLATPAK_GPG_KEY"
+  #         fingerprint=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ { print $10; exit }')
+  #         echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+  #       env:
+  #         FLATPAK_GPG_KEY: ${{ secrets.FLATPAK_GPG_KEY }}
+  #       shell: bash
+  #
+  #     - uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6.8
+  #       with:
+  #         manifest-path: .CI/com.chatterino.chatterino.yml
+  #         cache-key: flatpak-builder-${{ github.sha }}
+  #         gpg-sign: ${{ steps.gpg.outputs.fingerprint }}
+  #         # bundled below, so the bundle can point at the Flatpak repo
+  #         build-bundle: false
+  #
+  #     - name: Bundle
+  #       run: |
+  #         args=(--arch=x86_64 --runtime-repo="$FLATPAK_RUNTIME_REPO")
+  #         if [ -n "$GPG_FINGERPRINT" ]; then
+  #           # lets `flatpak update` update installs made from the bundle
+  #           gpg --export "$GPG_FINGERPRINT" > leafyrino.gpg
+  #           args+=(--repo-url="$FLATPAK_REPO_URL" --gpg-keys=leafyrino.gpg)
+  #         fi
+  #         flatpak build-bundle "${args[@]}" repo leafyrino.flatpak "$FLATPAK_APP_ID" master
+  #       env:
+  #         GPG_FINGERPRINT: ${{ steps.gpg.outputs.fingerprint }}
+  #       shell: bash
+  #
+  #     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+  #       with:
+  #         name: Leafyrino-x86_64.flatpak
+  #         path: leafyrino.flatpak
+  #
+  #     - name: Prepare Flatpak repo
+  #       if: env.PUBLISH_FLATPAK_REPO == 'true'
+  #       run: |
+  #         # GitHub Pages sometimes answers 503 for missing files, which breaks
+  #         # installs when the delta index Flatpak asks for doesn't exist
+  #         flatpak build-update-repo --gpg-sign="$GPG_FINGERPRINT" --title=Leafyrino --default-branch=master \
+  #           --generate-static-deltas repo
+  #         key=$(base64 -w0 leafyrino.gpg)
+  #         cat > repo/leafyrino.flatpakref <<EOF
+  #         [Flatpak Ref]
+  #         Name=$FLATPAK_APP_ID
+  #         Branch=master
+  #         Title=Leafyrino
+  #         Url=$FLATPAK_REPO_URL
+  #         SuggestRemoteName=leafyrino
+  #         RuntimeRepo=$FLATPAK_RUNTIME_REPO
+  #         IsRuntime=false
+  #         GPGKey=$key
+  #         EOF
+  #         cat > repo/leafyrino.flatpakrepo <<EOF
+  #         [Flatpak Repo]
+  #         Title=Leafyrino
+  #         Url=$FLATPAK_REPO_URL
+  #         GPGKey=$key
+  #         EOF
+  #       env:
+  #         GPG_FINGERPRINT: ${{ steps.gpg.outputs.fingerprint }}
+  #       shell: bash
+  #
+  #     # deployed by deploy-flatpak-repo once the release is out
+  #     - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+  #       if: env.PUBLISH_FLATPAK_REPO == 'true'
+  #       with:
+  #         path: repo/
 
+  # MARK: Main build
   build:
-    name: "Build ${{ matrix.os }}, Qt ${{ matrix.qt-version }} (LTO:${{ matrix.force-lto }}, crashpad:${{ matrix.skip-crashpad && 'off' || 'on' }})"
+    name: "Build ${{ matrix.os }}, Qt ${{ matrix.qt-version }} (LTO:${{ matrix.force-lto }}, crashpad:${{ case(matrix.skip-crashpad, 'off', 'on') }})"
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         include:
           # Windows
           - os: windows-latest
-            qt-version: 6.9.3
-            force-lto: false
+            qt-version: 6.12.0
+            force-lto: true
+            skip-artifact: false
+            skip-crashpad: false
+          # Windows on ARM
+          - os: windows-11-arm
+            qt-version: 6.12.0
+            force-lto: true
             skip-artifact: false
             skip-crashpad: false
           # macOS (ARM)
           - os: macos-latest
-            qt-version: 6.9.3
-            force-lto: false
+            qt-version: 6.12.0
+            macosx-deployment-target: "13.0"
+            force-lto: true
             skip-artifact: false
             skip-crashpad: false
 
@@ -171,51 +312,88 @@ jobs:
     env:
       C2_ENABLE_LTO: ${{ matrix.force-lto }}
       C2_ENABLE_CRASHPAD: ${{ matrix.skip-crashpad == false }}
+      C2_ARCH: ${{ case(endsWith(matrix.os, '-arm') || startsWith(matrix.os, 'macos'), 'arm', 'x86-64') }}
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx-deployment-target }}
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ case(github.event_name == 'pull_request', github.event.pull_request.head.sha, '') }} # checkout pull request HEAD if PR triggered this job
           submodules: recursive
           fetch-depth: 0 # allows for tags access
+          persist-credentials: false
+
+      - name: Determine build type
+        id: build-type
+        shell: bash
+        run: |
+          if [ "${CHATTERINO_BUILD_TYPE}" = "auto" ]; then
+            if git describe --exact-match --match 'v*'; then
+              echo "Auto - found release tag format"
+              echo "NIGHTLY_BUILD=Off" >> "$GITHUB_OUTPUT"
+            else
+              echo "Auto - did not find release tag format"
+              echo "NIGHTLY_BUILD=On" >> "$GITHUB_OUTPUT"
+            fi
+          elif [ "${CHATTERINO_BUILD_TYPE}" = "nightly" ]; then
+            echo "Override to nightly"
+            echo "NIGHTLY_BUILD=On" >> "$GITHUB_OUTPUT"
+          elif [ "${CHATTERINO_BUILD_TYPE}" = "stable" ]; then
+            echo "Override to stable"
+            echo "NIGHTLY_BUILD=Off" >> "$GITHUB_OUTPUT"
+          else
+            echo "Error: no build type variable set"
+            exit 1
+          fi
 
       - name: Install Qt6
         if: startsWith(matrix.qt-version, '6.')
-        uses: jurplel/install-qt-action@v4.3.0
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
         with:
           cache: true
           cache-key-prefix: ${{ runner.os }}-QtCache-${{ matrix.qt-version }}-v2
-          modules: qtimageformats
+          modules: qtimageformats qtcharts
           version: ${{ matrix.qt-version }}
+          # https://github.com/miurahr/aqtinstall/pull/1052
+          aqtsource: git+https://github.com/pzhlkj6612/forked-aqtinstall@7b60b0f64e2fdd28552d7603e9831b027172afb0
 
-      # WINDOWS
+      # MARK: Windows
       - name: Enable Developer Command Prompt (Windows)
         if: startsWith(matrix.os, 'windows')
-        uses: ilammy/msvc-dev-cmd@v1.13.0
+        uses: Chatterino/msvc-dev-cmd@24444121cb2805a7adbd23d0f4455d0916af896b # v2.0.7
+        with:
+          arch: ${{env.C2_ARCH == 'arm' && 'arm64' || 'x64' }}
 
       - name: Setup sccache (Windows)
         # sccache v0.7.4
-        uses: hendrikmuhs/ccache-action@v1.2.20
-        if: startsWith(matrix.os, 'windows')
+        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
+        if: runner.os == 'Windows' || runner.os == 'macOS'
         with:
-          variant: sccache
+          variant: ${{ case(runner.os == 'Windows', 'sccache', 'ccache') }}
           # only save on on the default (master) branch
           save: ${{ github.event_name == 'push' }}
-          key: sccache-build-${{ matrix.os }}-${{ matrix.qt-version }}-${{ matrix.skip-crashpad }}
+          key: sccache-build-${{ matrix.os }}-${{ runner.arch }}-${{ matrix.qt-version }}-${{ matrix.skip-crashpad }}
           restore-keys: |
-            sccache-build-${{ matrix.os }}-${{ matrix.qt-version }}
+            sccache-build-${{ matrix.os }}-${{ runner.arch }}-${{ matrix.qt-version }}
 
-      - name: Cache conan packages (Windows)
-        if: startsWith(matrix.os, 'windows')
-        uses: actions/cache@v5
+      - name: Cache conan packages (Windows/macOS)
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: ${{ runner.os }}-conan-user-${{ hashFiles('**/conanfile.py') }}-QT6
+          key: ${{ runner.os }}-${{ runner.arch }}-conan-user-${{ hashFiles('**/conanfile.py') }}-QT6
           path: ~/.conan2/
 
       - name: Setup Python (Windows)
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         if: startsWith(matrix.os, 'windows')
         with:
           python-version: "3.13"
+
+      - name: Install Clang (Windows)
+        uses: Nerixyz/install-llvm-action@4af87402e075801cb1ba829dcee5bfafdc733616
+        if: startsWith(matrix.os, 'windows')
+        with:
+          version: 22
 
       - name: Install and Setup Conan (Windows)
         if: startsWith(matrix.os, 'windows')
@@ -236,6 +414,7 @@ jobs:
               -b missing \
               --output-folder=. \
               -o with_openssl3=True
+          conan cache clean --source --build --download "*"
         shell: bash
 
       - name: Build (Windows)
@@ -243,72 +422,102 @@ jobs:
         shell: pwsh
         run: |
           cd build
+          # GitHub windows runners ship Chocolatey `ccache`, which CMake picks up as
+          # CMAKE_RC_COMPILER_LAUNCHER. That wraps `cmake -E cmake_llvm_rc` and breaks
+          # windows.rc via ccache @response files. Upstream uses llvm-rc + sccache for
+          # CXX only; strip ccache and clear launcher env so RC stays unwrapped.
+          $env:Path = (
+            $env:Path -split ';' |
+            Where-Object { $_ -and -not (Test-Path (Join-Path $_ 'ccache.exe')) }
+          ) -join ';'
+          Remove-Item Env:CMAKE_RC_COMPILER_LAUNCHER -ErrorAction SilentlyContinue
+          Remove-Item Env:CMAKE_CXX_COMPILER_LAUNCHER -ErrorAction SilentlyContinue
+          Remove-Item Env:CMAKE_C_COMPILER_LAUNCHER -ErrorAction SilentlyContinue
           cmake `
-              -G"NMake Makefiles" `
+              -G Ninja `
+              -DCMAKE_CXX_COMPILER=clang-cl `
+              -DCMAKE_C_COMPILER=clang-cl `
+              -DCMAKE_RC_COMPILER=llvm-rc `
+              -DCMAKE_LINKER_TYPE=LLD `
               -DCMAKE_BUILD_TYPE=RelWithDebInfo `
               -DCMAKE_TOOLCHAIN_FILE="conan_toolchain.cmake" `
               -DUSE_PRECOMPILED_HEADERS=ON `
               -DBUILD_WITH_CRASHPAD="$Env:C2_ENABLE_CRASHPAD" `
               -DCHATTERINO_LTO="$Env:C2_ENABLE_LTO" `
-              -DFORCE_JSON_GENERATION=On `
+              -DCHATTERINO_FORCE_LTO="$Env:C2_ENABLE_LTO" `
+              -DFORCE_JSON_GENERATION=${{ env.C2_ARCH == 'arm' && 'Off' || 'On' }} `
+              -DSKIP_JSON_GENERATION=${{ env.C2_ARCH == 'arm' && 'On' || 'Off' }} `
+              -DCHATTERINO_NIGHTLY_BUILD="${{ steps.build-type.outputs.NIGHTLY_BUILD }}" `
+              -DFORCE_JSON_GENERATION=Off `
               -DCHATTERINO_SPELLCHECK=On `
               ..
-          set cl=/MP
-          nmake /S /NOLOGO
+          ninja
 
       - name: Build crashpad (Windows)
         if: startsWith(matrix.os, 'windows') && !matrix.skip-crashpad
         shell: pwsh
         run: |
           cd build
-          set cl=/MP
-          nmake /S /NOLOGO chatterino-crash-handler
+          ninja chatterino-crash-handler
           mkdir Chatterino2/crashpad
           cp bin/crashpad/crashpad-handler.exe Chatterino2/crashpad/crashpad-handler.exe
-          7z a bin/chatterino-Qt-${{ matrix.qt-version }}.pdb.7z bin/chatterino.pdb
+          7z a bin/leafyrino-${{ env.C2_ARCH }}-Qt-${{ matrix.qt-version }}.pdb.7z bin/${{ env.C2_APP_EXECUTABLE }}.pdb
 
       - name: Prepare build dir (windows)
         if: startsWith(matrix.os, 'windows')
         working-directory: build
         run: |
-          windeployqt bin/chatterino.exe --release --no-compiler-runtime --no-translations --no-opengl-sw --dir Chatterino2/ --force-openssl
-          cp bin/chatterino.exe Chatterino2/
+          windeployqt bin/${{ env.C2_APP_EXECUTABLE }}.exe --release --no-compiler-runtime --no-translations --no-opengl-sw --dir Chatterino2/ --force-openssl
+          cp bin/${{ env.C2_APP_EXECUTABLE }}.exe Chatterino2/
           ..\.CI\deploy-crt.ps1 Chatterino2
-          echo nightly > Chatterino2/modes
 
       - name: Package (windows)
         if: startsWith(matrix.os, 'windows')
         working-directory: build
         run: |
-          7z a chatterino-windows-x86-64-Qt-${{ matrix.qt-version }}.zip Chatterino2/
+          7z a chatterino-windows-${{ env.C2_ARCH }}-Qt-${{ matrix.qt-version }}.zip Chatterino2/
 
       - name: Upload artifact (Windows - binary)
         if: startsWith(matrix.os, 'windows') && !matrix.skip-artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: chatterino-windows-x86-64-Qt-${{ matrix.qt-version }}.zip
-          path: build/chatterino-windows-x86-64-Qt-${{ matrix.qt-version }}.zip
+          name: chatterino-windows-${{ env.C2_ARCH }}-Qt-${{ matrix.qt-version }}.zip
+          path: build/chatterino-windows-${{ env.C2_ARCH }}-Qt-${{ matrix.qt-version }}.zip
 
       - name: Upload artifact (Windows - symbols)
         if: startsWith(matrix.os, 'windows') && !matrix.skip-artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: chatterino-windows-x86-64-Qt-${{ matrix.qt-version }}-symbols.pdb.7z
-          path: build/bin/chatterino-Qt-${{ matrix.qt-version }}.pdb.7z
+          name: leafyrino-windows-${{ env.C2_ARCH }}-Qt-${{ matrix.qt-version }}-symbols.pdb.7z
+          path: build/bin/leafyrino-${{ env.C2_ARCH }}-Qt-${{ matrix.qt-version }}.pdb.7z
 
-      - name: Clean Conan cache
-        if: startsWith(matrix.os, 'windows')
-        run: conan cache clean --source --build --download "*"
-        shell: bash
-
-      # MACOS
+      # MARK: macOS
       - name: Install dependencies (MacOS)
         if: startsWith(matrix.os, 'macos')
         run: |
           # binary dependencies
-          ./.CI/SetupHomebrewDeps.sh boost openssl hunspell
-          # build and header-only dependencies
-          brew install rapidjson p7zip create-dmg tree
+          brew install rapidjson p7zip create-dmg tree conan ninja
+        shell: bash
+
+      - name: Setup Conan (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          conan --version
+          conan profile detect -f
+        shell: bash
+
+      - name: Install conan dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir build && cd build
+          conan install .. \
+              -s build_type=Release \
+              -c tools.cmake.cmaketoolchain:generator=Ninja \
+              -s "arch=armv8|x86_64" \
+              -b missing \
+              --output-folder=. \
+              -o with_openssl3=True
+          conan cache clean --source --build --download "*"
         shell: bash
 
       - name: Build (MacOS)
@@ -317,20 +526,22 @@ jobs:
           mkdir -p build
           cd build
           cmake \
+              -DCMAKE_TOOLCHAIN_FILE="conan_toolchain.cmake" \
               -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
               -DUSE_PRECOMPILED_HEADERS=OFF \
               -DCHATTERINO_LTO="$C2_ENABLE_LTO" \
               -DCHATTERINO_NO_AVIF_PLUGIN=On \
               -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
               -DFORCE_JSON_GENERATION=Off \
+              -DCHATTERINO_NIGHTLY_BUILD=${{ steps.build-type.outputs.NIGHTLY_BUILD }} \
               -DCHATTERINO_SPELLCHECK=On \
+              -G Ninja \
               ..
-          make -j"$(sysctl -n hw.logicalcpu)"
+          ninja
         shell: bash
 
       - name: Package (MacOS)
-        if: startsWith(matrix.os, 'macos')
+        if: runner.os == 'macOS'
         env:
           OUTPUT_DMG_PATH: chatterino-macos-Qt-${{ matrix.qt-version}}-universal.dmg
         run: |
@@ -347,117 +558,61 @@ jobs:
 
           ./../.CI/MacDeploy.sh
 
-          # Copy dynamic library dependencies into the Frameworks directory
-          cp /opt/universal-lib/libcrypto.dylib chatterino.app/Contents/Frameworks/libcrypto.3.dylib
-          cp /opt/universal-lib/libssl.dylib chatterino.app/Contents/Frameworks/libssl.3.dylib
-          cp /opt/universal-lib/libhunspell-1.7.0.dylib chatterino.app/Contents/Frameworks/libhunspell-1.7.0.dylib
-
-          ls -la chatterino.app/Contents/Frameworks
+          ls -la "${{ env.C2_APP_BUNDLE }}/Contents/Frameworks"
 
           # Fix the library IDs to match their new location
-          install_name_tool -id @executable_path/../Frameworks/libssl.3.dylib chatterino.app/Contents/Frameworks/libssl.3.dylib
-          install_name_tool -id @executable_path/../Frameworks/libcrypto.3.dylib chatterino.app/Contents/Frameworks/libcrypto.3.dylib
+          # install_name_tool -id @executable_path/../Frameworks/libssl.3.dylib "${{ env.C2_APP_BUNDLE }}/Contents/Frameworks/libssl.3.dylib"
+          # install_name_tool -id @executable_path/../Frameworks/libcrypto.3.dylib "${{ env.C2_APP_BUNDLE }}/Contents/Frameworks/libcrypto.3.dylib"
 
-          otool -L chatterino.app/Contents/Frameworks/libssl.3.dylib
+          otool -L "${{ env.C2_APP_BUNDLE }}/Contents/Frameworks/libssl.3.dylib"
           # Fix the search path for libcrypto in libssl
-          otool -L chatterino.app/Contents/Frameworks/libssl.3.dylib \
-            | grep libcrypto.3.dylib \
-            | cut -d" " -f1 \
-            | cut -f2 \
-            | while read input_crypto_dylib; do \
-                install_name_tool -change \
-                  "$input_crypto_dylib" \
-                  @executable_path/../Frameworks/libcrypto.3.dylib \
-                  chatterino.app/Contents/Frameworks/libssl.3.dylib; \
-              done
-          # Fix the search path for lib{crypto,ssl,hunspell} in chatterino
-          otool -L chatterino.app/Contents/MacOS/chatterino \
-            | grep /opt \
-            | cut -d" " -f1 \
-            | cut -f2 \
-            | while read og_entry; do \
-                echo $og_entry; \
-                install_name_tool -change \
-                  "$og_entry" \
-                  @executable_path/../Frameworks/$(echo $og_entry | sed -E 's/.*(libssl|libcrypto|libhunspell)/\1/') \
-                  chatterino.app/Contents/MacOS/chatterino; \
-              done
 
           ./../.CI/CreateDMG.sh
         shell: bash
 
       - name: Upload artifact (MacOS)
         if: startsWith(matrix.os, 'macos')
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: chatterino-macos-Qt-${{ matrix.qt-version }}-universal.dmg
           path: build/chatterino-macos-Qt-${{ matrix.qt-version }}-universal.dmg
 
+  # MARK: Create release
   create-release:
-    needs: [build-ubuntu-docker, build-flatpak, build]
+    # needs: [build-ubuntu, build-flatpak, build]
+    needs: [build-ubuntu, build]
     runs-on: ubuntu-latest
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/chatterino7')
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/leafyrino')
+    permissions:
+      contents: write # create release
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ case(github.event_name == 'pull_request', github.event.pull_request.head.sha, '') }} # checkout pull request HEAD if PR triggered this job
           fetch-depth: 0 # allows for tags access
+          persist-credentials: true # Required to update the nightly-build tag.
 
-      # Windows
-      - uses: actions/download-artifact@v7
-        name: Windows Qt6.9.3
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        name: Download artifacts
         with:
-          name: chatterino-windows-x86-64-Qt-6.9.3.zip
           path: release-artifacts/
-
-      - uses: actions/download-artifact@v7
-        name: Windows Qt6.9.3 symbols
-        with:
-          name: chatterino-windows-x86-64-Qt-6.9.3-symbols.pdb.7z
-          path: release-artifacts/
-
-      # Linux
-      - uses: actions/download-artifact@v7
-        name: Linux AppImage
-        with:
-          name: Chatterino-x86_64-Qt-6.7.2.AppImage
-          path: release-artifacts/
-
-      - uses: actions/download-artifact@v7
-        name: Ubuntu 22.04 deb
-        with:
-          name: Chatterino-ubuntu-22.04-Qt-6.7.2.deb
-          path: release-artifacts/
-
-      - uses: actions/download-artifact@v7
-        name: Ubuntu 24.04 deb
-        with:
-          name: Chatterino-ubuntu-24.04-Qt-6.7.2.deb
-          path: release-artifacts/
-
-      - uses: actions/download-artifact@v7
-        name: Flatpak
-        with:
-          name: chatterino-x86_64.flatpak
-          path: release-artifacts/
-
-      # macOS
-      - uses: actions/download-artifact@v7
-        name: macOS Qt6.9.3 dmg
-        with:
-          name: chatterino-macos-Qt-6.9.3-universal.dmg
-          path: release-artifacts/
+          # the Flatpak repo goes to GitHub Pages, not the release
+          pattern: "!github-pages"
+          merge-multiple: true
 
       - name: Rename artifacts
         run: |
           ls -l
           # Rename the macos build to indicate that it's for macOS 13.0 users
-          mv chatterino-macos-Qt-6.9.3-universal.dmg Chatterino-macOS-13.0-universal.dmg
+          mv chatterino-macos-Qt-6.12.0-universal.dmg Chatterino-macOS-13.0-universal.dmg
+          # Rename Windows ARM64 to indicate that it's not well tested
+          mv chatterino-windows-arm-Qt-6.12.0.zip Experimental-ARM64-chatterino-windows-Qt-6.12.0.zip
         working-directory: release-artifacts
         shell: bash
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -467,13 +622,13 @@ jobs:
           delimiter=$(openssl rand -hex 32)
           {
             echo "changelog<<$delimiter"
-            python3 ./.CI/format-recent-changes.py
+            python3 ./.CI/format-recent-changes.py --artifacts release-artifacts --include-installer
             echo $delimiter
           } >> "$GITHUB_OUTPUT"
         shell: bash
 
       - name: Create release
-        uses: ncipollo/release-action@v1.20.0
+        uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1.21.0
         with:
           replacesArtifacts: true
           allowUpdates: true
@@ -489,3 +644,29 @@ jobs:
           git tag -f nightly-build
           git push -f origin nightly-build
         shell: bash
+
+  # MARK: Flatpak repo
+  # deploy-flatpak-repo:
+  #   needs: [create-release]
+  #   runs-on: ubuntu-latest
+  #   if: (github.event_name == 'push' && github.ref == 'refs/heads/leafyrino')
+  #   permissions:
+  #     pages: write # deploy the repo
+  #     id-token: write # required by deploy-pages
+  #   environment:
+  #     name: github-pages
+  #     url: ${{ steps.deployment.outputs.page_url }}
+  #   steps:
+  #     - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+  #       id: deployment
+
+  # MARK: Collect
+  collect:
+    # needs: [build, build-ubuntu, build-flatpak]
+    needs: [build, build-ubuntu]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - run: jq --exit-status 'all(.result == "success")' <<< '${{ toJson(needs) }}'
+      - name: Done
+        run: exit 0
