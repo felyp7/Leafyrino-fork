@@ -1035,6 +1035,178 @@ QStringList splitCommaSeparatedString(const QString &str)
     return list;
 }
 
+namespace {
+
+// Moved out of the three copy-pasted switch statements.
+QString describeColorError(const QString &color,
+                           HelixUpdateUserChatColorError error,
+                           const QString &helixErrorMessage)
+{
+    QString errorMessage =
+        QString("Failed to change color to %1 - ").arg(color);
+
+    switch (error)
+    {
+        case HelixUpdateUserChatColorError::UserMissingScope: {
+            errorMessage +=
+                "Missing required scope. Re-login with your "
+                "account and try again.";
+        }
+        break;
+
+        case HelixUpdateUserChatColorError::Forwarded: {
+            errorMessage += helixErrorMessage + ".";
+        }
+        break;
+
+        case HelixUpdateUserChatColorError::Unknown:
+        default: {
+            errorMessage += "An unknown error has occurred.";
+        }
+        break;
+    }
+
+    return errorMessage;
+}
+
+}  // namespace
+
+// Single place that decides how a message (or reply) actually goes out.
+// Replaces the ~8 copies of the helix / "$" / raw / sendMessage block, so
+// send and reply can no longer drift apart (fix #5).
+void TwitchIrcServer::dispatchMessage(
+    const std::shared_ptr<TwitchChannel> &channel, const QString &message,
+    const QString &replyId)
+{
+    const QString name = channel->getName();
+
+    if (getSettings()->shouldSendHelixChat())
+    {
+        sendHelixMessage(channel, message, replyId);
+        return;
+    }
+
+    const bool isDollarChannel = name.startsWith("$");
+
+    if (replyId.isEmpty())
+    {
+        if (isDollarChannel)
+        {
+            this->sendRawMessage("PRIVMSG " + name.mid(1) + " :" + message);
+        }
+        else
+        {
+            this->sendMessage(name, message);
+        }
+        return;
+    }
+
+    // Reply over IRC. For "$" channels this mirrors the non-reply behaviour
+    // (no '#' prefix) - adjust if "$" channels need something different.
+    const QString target = isDollarChannel ? name.mid(1) : "#" + name;
+    this->sendRawMessage("@reply-parent-msg-id=" + replyId + " PRIVMSG " +
+                         target + " :" + message);
+}
+
+// Decides which color (if any) should be applied for this channel.
+// The rainbow state is only advanced if the channel actually uses rainbow,
+// so messages in non-rainbow channels no longer step the cycle (fix #4).
+std::optional<QString> TwitchIrcServer::colorForChannel(
+    const QString &channelName)
+{
+    if (getSettings()->allowRainbowChannels &&
+        !splitCommaSeparatedString(getSettings()->rainbowChannels)
+             .contains(channelName, Qt::CaseInsensitive))
+    {
+        if (getSettings()->enableDefaultColor)
+        {
+            return QString(getSettings()->defaultColor);
+        }
+        return std::nullopt;  // don't touch the color
+    }
+
+    QString color;
+
+    if (getSettings()->rainbowMessagesPrime)
+    {
+        if (!rainbowHue.contains(channelName))
+        {
+            rainbowHue[channelName] = getSettings()->rainbowStartingHue;
+        }
+
+        auto hue = rainbowHue[channelName];
+        hue += getSettings()->rainbowSpeed;
+        if (hue >= 360)
+        {
+            hue -= 360;
+        }
+
+        const auto sat = getSettings()->rainbowSaturation;
+        const auto light = getSettings()->rainbowLight;
+        color = QColor::fromHsl(hue, sat, light).name();
+
+        rainbowHue[channelName] = hue;
+    }
+    else
+    {
+        QString colors[13]{"firebrick",    "red",        "orange_red",
+                           "chocolate",    "golden_rod", "yellow_green",
+                           "spring_green", "sea_green",  "cadet_blue",
+                           "dodger_blue",  "blue",       "blue_violet",
+                           "hot_pink"};
+
+        auto colorID = nonPrimeColorsIndex[channelName];
+        if (colorID >= 12)
+        {
+            colorID = 0;
+        }
+
+        color = colors[++colorID];
+
+        nonPrimeColorsIndex[channelName] = colorID;
+    }
+
+    return color;
+}
+
+// Changes the chat color and sends the message.
+//   sendFirst == true:  message goes out immediately, color is applied for
+//                       the *next* message. The error callback only reports
+//                       the error, it does NOT resend (fix #1).
+//   sendFirst == false: color is applied first, message goes out once the
+//                       request finished (success or failure).
+// No `&sent` captured anywhere anymore (fix #2); everything is by value.
+void TwitchIrcServer::sendWithColor(
+    const std::shared_ptr<TwitchChannel> &channel, const QString &message,
+    const QString &replyId, const QString &color, bool sendFirst)
+{
+    if (sendFirst)
+    {
+        this->dispatchMessage(channel, message, replyId);
+    }
+
+    getHelix()->updateUserChatColor(
+        getApp()->getAccounts()->twitch.getCurrent()->getUserId(), color,
+        [this, channel, message, replyId, sendFirst] {
+            if (!sendFirst)
+            {
+                this->dispatchMessage(channel, message, replyId);
+            }
+        },
+        [this, channel, message, replyId, color,
+         sendFirst](auto error, auto helixErrorMessage) {
+            channel->addMessage(
+                makeSystemMessage(
+                    describeColorError(color, error, helixErrorMessage)),
+                MessageContext::Original);
+
+            if (!sendFirst)
+            {
+                this->dispatchMessage(channel, message, replyId);
+            }
+        });
+}
+
 void TwitchIrcServer::onMessageSendRequested(
     const std::shared_ptr<TwitchChannel> &channel, const QString &message,
     bool &sent)
@@ -1047,226 +1219,29 @@ void TwitchIrcServer::onMessageSendRequested(
         return;
     }
 
-    QString channelName = channel->getName();
-    QString defaultColor = getSettings()->defaultColor;
-
-
     if (getSettings()->rainbowMessages)
     {
-        QString color;
-
-        if (getSettings()->rainbowMessagesPrime)
+        auto color = this->colorForChannel(channel->getName());
+        if (!color)
         {
-            if (!rainbowHue.contains(channel->getName()))
-            {
-                rainbowHue[channel->getName()] =
-                    getSettings()->rainbowStartingHue;
-            }
-
-            auto hue = rainbowHue[channel->getName()];
-            hue += getSettings()->rainbowSpeed;
-            if (hue >= 360)
-            {
-                hue -= 360;
-            }
-
-            const auto sat = getSettings()->rainbowSaturation;
-            const auto light = getSettings()->rainbowLight;
-            color = QColor::fromHsl(hue, sat, light).name();
-
-            rainbowHue[channel->getName()] = hue;
-        }
-        else
-        {
-            QString colors[13]{"firebrick",    "red",        "orange_red",
-                               "chocolate",    "golden_rod", "yellow_green",
-                               "spring_green", "sea_green",  "cadet_blue",
-                               "dodger_blue",  "blue",       "blue_violet",
-                               "hot_pink"};
-
-            auto colorID = nonPrimeColorsIndex[channel->getName()];
-            if (colorID >= 12)
-            {
-                colorID = 0;
-            }
-
-            color = colors[++colorID];
-
-            nonPrimeColorsIndex[channel->getName()] = colorID;
+            // Rainbow is not active for this channel: send as-is.
+            // (Early return without chatColorCycler_ matches the old behaviour.)
+            this->dispatchMessage(channel, message, {});
+            sent = true;
+            return;
         }
 
-        // Handle allowRainbowChannels setting
-        if (getSettings()->allowRainbowChannels &&
-            !splitCommaSeparatedString(getSettings()->rainbowChannels).contains(channelName, Qt::CaseInsensitive))
-        {
-            if (getSettings()->enableDefaultColor)
-            {
-                color = defaultColor; // Use default color if enabled
-            }
-            else
-            {
-                // Send message without changing the color
-                if (getSettings()->shouldSendHelixChat())
-                {
-                    sendHelixMessage(channel, message);
-                }
-                else if (channel->getName().startsWith("$"))
-                {
-                    this->sendRawMessage("PRIVMSG " + channel->getName().mid(1) + " :" + message);
-                }
-                else
-                {
-                    this->sendMessage(channel->getName(), message);
-                }
-                sent = true;
-                return;
-            }
-        }
-
-
-        if (getSettings()->rainbowMethod) {
-                if (getSettings()->shouldSendHelixChat())
-                  {
-                  sendHelixMessage(channel, message);
-                  }
-                else if (channel->getName().startsWith("$"))
-                {
-                    this->sendRawMessage("PRIVMSG " +
-                                         channel->getName().mid(1) + " :" +
-                                         message);
-                } 
-                else
-                {
-                  this->sendMessage(channel->getName(), message);
-                }
-
-        getHelix()->updateUserChatColor(
-            getApp()->getAccounts()->twitch.getCurrent()->getUserId(), color,
-            [channel, this, &sent, message] {
-            },
-            [color, channel, this, &sent, message](auto error,
-                                                   auto helixErrorMessage) {
-                QString errorMessage =
-                    QString("Failed to change color to %1 - ").arg(color);
-
-                switch (error)
-                {
-                    case HelixUpdateUserChatColorError::UserMissingScope: {
-                        errorMessage +=
-                            "Missing required scope. Re-login with your "
-                            "account and try again.";
-                    }
-                    break;
-
-                    case HelixUpdateUserChatColorError::Forwarded: {
-                        errorMessage += helixErrorMessage + ".";
-                    }
-                    break;
-
-                    case HelixUpdateUserChatColorError::Unknown:
-                    default: {
-                        errorMessage += "An unknown error has occurred.";
-                    }
-                    break;
-                }
-
-                channel->addMessage(makeSystemMessage(errorMessage), MessageContext::Original);
-
-                if (getSettings()->shouldSendHelixChat())
-                  {
-                  sendHelixMessage(channel, message);
-                  }
-                else if (channel->getName().startsWith("$"))
-                {
-                    this->sendRawMessage("PRIVMSG " +
-                                         channel->getName().mid(1) + " :" +
-                                         message);
-                } 
-                else
-                {
-                  this->sendMessage(channel->getName(), message);
-                }
-            });
-        }
-        else if (!getSettings()->rainbowMethod) {
-            getHelix()->updateUserChatColor(
-            getApp()->getAccounts()->twitch.getCurrent()->getUserId(), color,
-            [channel, this, &sent, message] {
-                    if (getSettings()->shouldSendHelixChat())
-                    {
-                    sendHelixMessage(channel, message);
-                    }
-                    else
-                    {
-                    this->sendMessage(channel->getName(), message);
-                    }
-            },
-            [color, channel, this, &sent, message](auto error,
-                                                   auto helixErrorMessage) {
-                QString errorMessage =
-                    QString("Failed to change color to %1 - ").arg(color);
-
-                switch (error)
-                {
-                    case HelixUpdateUserChatColorError::UserMissingScope: {
-                        errorMessage +=
-                            "Missing required scope. Re-login with your "
-                            "account and try again.";
-                    }
-                    break;
-
-                    case HelixUpdateUserChatColorError::Forwarded: {
-                        errorMessage += helixErrorMessage + ".";
-                    }
-                    break;
-
-                    case HelixUpdateUserChatColorError::Unknown:
-                    default: {
-                        errorMessage += "An unknown error has occurred.";
-                    }
-                    break;
-                }
-
-                channel->addMessage(makeSystemMessage(errorMessage), MessageContext::Original);
-
-                if (getSettings()->shouldSendHelixChat())
-                  {
-                  sendHelixMessage(channel, message);
-                  }
-                else if (channel->getName().startsWith("$"))
-                {
-                    this->sendRawMessage("PRIVMSG " +
-                                         channel->getName().mid(1) + " :" +
-                                         message);
-                } 
-                else
-                {
-                  this->sendMessage(channel->getName(), message);
-                }
-            });
-        }
+        this->sendWithColor(channel, message, {}, *color,
+                            getSettings()->rainbowMethod);
     }
     else
     {
-    if (getSettings()->shouldSendHelixChat())
-        {
-            sendHelixMessage(channel, message);
-        }
-        else if (channel->getName().startsWith("$"))
-        {
-            this->sendRawMessage("PRIVMSG " +
-                             channel->getName().mid(1) + " :" +
-                                         message);
-        } 
-        else
-        {
-            this->sendMessage(channel->getName(), message);
-        }
+        this->dispatchMessage(channel, message, {});
     }
+
     sent = true;
     this->chatColorCycler_.onMessageSent(channel);
 }
-
 
 void TwitchIrcServer::onReplySendRequested(
     const std::shared_ptr<TwitchChannel> &channel, const QString &message,
@@ -1280,132 +1255,26 @@ void TwitchIrcServer::onReplySendRequested(
         return;
     }
 
-    QString channelName = channel->getName();
-
-
-if (getSettings()->rainbowMessages)
+    if (getSettings()->rainbowMessages)
     {
-        QString color;
-        if (getSettings()->allowRainbowChannels &&
-            !splitCommaSeparatedString(getSettings()->rainbowChannels).contains(channelName, Qt::CaseInsensitive))
-            {
-           
-                if (getSettings()->shouldSendHelixChat())
-                  {
-                  sendHelixMessage(channel, message, replyId);
-                  }
-                  else
-                  {
-                  this->sendRawMessage("@reply-parent-msg-id=" + replyId + " PRIVMSG #" +
-                             channel->getName() + " :" + message);
-                  }
+        // Same logic as normal messages now: honours enableDefaultColor,
+        // "$" channels and rainbowMethod (fix #5).
+        auto color = this->colorForChannel(channel->getName());
+        if (!color)
+        {
+            this->dispatchMessage(channel, message, replyId);
             sent = true;
             return;
         }
-        if (getSettings()->rainbowMessagesPrime)
-        {
-            if (!rainbowHue.contains(channel->getName()))
-            {
-                rainbowHue[channel->getName()] =
-                    getSettings()->rainbowStartingHue;
-            }
 
-            auto hue = rainbowHue[channel->getName()];
-            hue += getSettings()->rainbowSpeed;
-            if (hue >= 360)
-            {
-                hue -= 360;
-            }
-
-            const auto sat = getSettings()->rainbowSaturation;
-            const auto light = getSettings()->rainbowLight;
-            color = QColor::fromHsl(hue, sat, light).name();
-
-            rainbowHue[channel->getName()] = hue;
-        }
-        else
-        {
-            QString colors[13]{"firebrick",    "red",        "orange_red",
-                               "chocolate",    "golden_rod", "yellow_green",
-                               "spring_green", "sea_green",  "cadet_blue",
-                               "dodger_blue",  "blue",       "blue_violet",
-                               "hot_pink"};
-
-            auto colorID = nonPrimeColorsIndex[channel->getName()];
-            if (colorID >= 12)
-            {
-                colorID = 0;
-            }
-
-            color = colors[++colorID];
-
-            nonPrimeColorsIndex[channel->getName()] = colorID;
-        }
-
-        getHelix()->updateUserChatColor(
-            getApp()->getAccounts()->twitch.getCurrent()->getUserId(), color,
-            [channel, this, &sent, message, replyId] {
-                  if (getSettings()->shouldSendHelixChat())
-                  {
-                  sendHelixMessage(channel, message, replyId);
-                  }
-                  else
-                  {
-                  this->sendRawMessage("@reply-parent-msg-id=" + replyId + " PRIVMSG #" +
-                             channel->getName() + " :" + message);
-                  }
-            },
-            [color, channel, this, &sent, message, replyId](auto error,
-                                                   auto helixErrorMessage) {
-                QString errorMessage =
-                    QString("Failed to change color to %1 - ").arg(color);
-
-                switch (error)
-                {
-                    case HelixUpdateUserChatColorError::UserMissingScope: {
-                        errorMessage +=
-                            "Missing required scope. Re-login with your "
-                            "account and try again.";
-                    }
-                    break;
-
-                    case HelixUpdateUserChatColorError::Forwarded: {
-                        errorMessage += helixErrorMessage + ".";
-                    }
-                    break;
-
-                    case HelixUpdateUserChatColorError::Unknown:
-                    default: {
-                        errorMessage += "An unknown error has occurred.";
-                    }
-                    break;
-                }
-
-                channel->addMessage(makeSystemMessage(errorMessage), MessageContext::Original);
-
-                    if (getSettings()->shouldSendHelixChat())
-                    {
-                    sendHelixMessage(channel, message, replyId);
-                    }
-                    else
-                    {
-                    this->sendRawMessage("@reply-parent-msg-id=" + replyId + " PRIVMSG #" +
-                                                       channel->getName() + " :" + message);
-                    }
-            });
+        this->sendWithColor(channel, message, replyId, *color,
+                            getSettings()->rainbowMethod);
     }
     else
     {
-    if (getSettings()->shouldSendHelixChat())
-    {
-        sendHelixMessage(channel, message, replyId);
+        this->dispatchMessage(channel, message, replyId);
     }
-    else
-    {
-        this->sendRawMessage("@reply-parent-msg-id=" + replyId + " PRIVMSG #" +
-                             channel->getName() + " :" + message);
-    }
-    }
+
     sent = true;
     this->chatColorCycler_.onMessageSent(channel);
 }
