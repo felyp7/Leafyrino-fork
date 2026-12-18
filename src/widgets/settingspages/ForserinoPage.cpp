@@ -30,6 +30,7 @@ namespace chatterino {
 
 namespace {
 
+/// Ignores the mouse wheel, so scrolling the page doesn't change the value.
 class NoWheelSlider : public QSlider
 {
 public:
@@ -38,12 +39,10 @@ public:
 protected:
     void wheelEvent(QWheelEvent *event) override
     {
-        event->ignore();  // let the scroll area handle it
+        event->ignore();
     }
 };
 
-/// Draws a row of color swatches. With a gap of 0 the swatches touch, which
-/// looks like a smooth gradient.
 class PreviewStrip : public QWidget
 {
 public:
@@ -91,14 +90,8 @@ private:
     qreal gap_ = 3;
 };
 
-/// Adds one "label | slider | number | Reset" row to the page.
-///
-/// The slider and the spin box edit the same setting and stay in sync.
-/// `isEnabled` decides whether the row is usable; it is re-checked whenever
-/// one of the `dependsOn` settings changes.
-///
-/// SettingWidget::conditionallyEnabledBy() can't combine conditions (the last
-/// change wins), which is why this does its own enabling.
+/// Slider + spin box + Reset for an int setting. Does its own enabling because
+/// SettingWidget::conditionallyEnabledBy() can't combine conditions.
 QWidget *addSliderRow(GeneralPageView &layout, const QString &labelText,
                       IntSetting &setting, int min, int max, int defaultValue,
                       std::function<bool()> isEnabled,
@@ -109,14 +102,14 @@ QWidget *addSliderRow(GeneralPageView &layout, const QString &labelText,
     auto *box = new QHBoxLayout(row);
     box->setContentsMargins(0, 0, 0, 0);
 
-    // The other SettingWidgets append ":" to their labels, so do the same
+    // other SettingWidgets append ":" to labels
     auto *label = new QLabel(labelText + ":");
     label->setMinimumWidth(220);
 
     auto *slider = new NoWheelSlider(Qt::Horizontal);
     slider->setRange(min, max);
 
-    auto *spin = new SpinBox;  // same spin box intInput() uses
+    auto *spin = new SpinBox;
     spin->setRange(min, max);
     spin->setFixedWidth(70);
 
@@ -127,24 +120,19 @@ QWidget *addSliderRow(GeneralPageView &layout, const QString &labelText,
     box->addWidget(spin);
     box->addWidget(reset);
 
-    // Initial value (set before connecting so nothing is written back)
     const int initial = std::clamp(setting.getValue(), min, max);
     slider->setValue(initial);
     spin->setValue(initial);
 
-    // Keep slider and spin box in sync. Qt does not emit valueChanged when the
-    // value is unchanged, so this does not loop.
     QObject::connect(slider, &QSlider::valueChanged, spin, &QSpinBox::setValue);
     QObject::connect(spin, QOverload<int>::of(&QSpinBox::valueChanged), slider,
                      &QSlider::setValue);
 
-    // Widget -> setting
     QObject::connect(spin, QOverload<int>::of(&QSpinBox::valueChanged), row,
                      [&setting](int value) {
                          setting.setValue(value);
                      });
 
-    // Setting -> widget (if it changes somewhere else)
     setting.connect(
         [spin](const int &value, const auto &) {
             if (spin->value() != value)
@@ -154,13 +142,11 @@ QWidget *addSliderRow(GeneralPageView &layout, const QString &labelText,
         },
         holder, false);
 
-    // Reset
     QObject::connect(reset, &QPushButton::clicked, row,
                      [spin, defaultValue] {
                          spin->setValue(defaultValue);
                      });
 
-    // Grey the row out when it has no effect
     auto updateEnabled = [row, isEnabled] {
         row->setEnabled(isEnabled());
     };
@@ -173,16 +159,11 @@ QWidget *addSliderRow(GeneralPageView &layout, const QString &labelText,
         dependency->connect(onChange, holder, false);
     }
 
-    // Passing keywords makes the row show up in the settings search
+    // keywords make the row searchable
     layout.addWidget(row, QStringList{labelText});
     return row;
 }
 
-/// Adds the live preview: a strip showing what the current settings produce,
-/// plus a note if the custom palette needs attention.
-///
-/// Normally it shows the next 15 colors. With a blended palette it shows one
-/// full cycle (up to 60 steps) as a smooth strip.
 QWidget *addPreviewRow(GeneralPageView &layout,
                        pajlada::Signals::SignalHolder &holder)
 {
@@ -198,8 +179,9 @@ QWidget *addPreviewRow(GeneralPageView &layout,
     box->addWidget(strip);
     box->addWidget(note);
 
-    constexpr int COUNT = 15;
-    constexpr int MAX_BLEND_SWATCHES = 60;
+    // static so the lambda can use them without capturing
+    static constexpr int COUNT = 15;
+    static constexpr int MAX_BLEND_SWATCHES = 60;
 
     auto refresh = [strip, note] {
         auto &s = *getSettings();
@@ -309,7 +291,6 @@ QWidget *addPreviewRow(GeneralPageView &layout,
     };
     refresh();
 
-    // Repaint whenever anything that affects the colors changes
     auto &s = *getSettings();
     auto onChange = [refresh](const auto &, const auto &) {
         refresh();
@@ -357,18 +338,14 @@ void ForserinoPage::initLayout(GeneralPageView &layout)
 {
     auto &s = *getSettings();
 
-    // Note: addTitle()/addSubtitle() and most SettingWidget labels add a ":"
-    // themselves, so none is written here.
     layout.addTitle("Rainbow username colors");
 
     layout.addSubtitle("General");
 
-    // Master switch
     SettingWidget::checkbox("Enable rainbow username colors",
                             s.rainbowMessages)
         ->addTo(layout);
 
-    // Only does something while the master switch is on
     SettingWidget::checkbox("Change color after sending instead of before",
                             s.rainbowMethod)
         ->setTooltip("Off: the color is changed first, then the message is "
@@ -445,9 +422,11 @@ void ForserinoPage::initLayout(GeneralPageView &layout)
     addSliderRow(layout, "Messages per step (1-100)",
                  s.rainbowPaletteBlendSteps, 1, 100, 10, blendStepsEnabled,
                  blendStepsDeps, this->managedConnections_);
+
     layout.addSubtitle("Preview");
     addPreviewRow(layout, this->managedConnections_);
 
+    // no QFormLayout: addTo(view, formLayout) puts checkboxes in the wrong column
     layout.addSubtitle("Channels");
 
     SettingWidget::checkbox("Only use rainbow in these channels",
@@ -458,8 +437,6 @@ void ForserinoPage::initLayout(GeneralPageView &layout)
         ->conditionallyEnabledBy(s.allowRainbowChannels)
         ->addTo(layout);
 
-    // The default color is what you get in channels where rainbow is not
-    // used, so it only makes sense with the channel restriction enabled.
     SettingWidget::checkbox("Use a default color everywhere else",
                             s.enableDefaultColor)
         ->conditionallyEnabledBy(s.allowRainbowChannels)
