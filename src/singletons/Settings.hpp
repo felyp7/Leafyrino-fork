@@ -587,6 +587,8 @@ public:
     BoolSetting enableDefaultColor = {"/misc/enableDefaultColor", false};
     QStringSetting defaultColor = {"/misc/defaultColor", "#000000"};
 
+    BoolSetting rainbowPaletteBlend = {"/forserino/rainbowPaletteBlend", false};
+    IntSetting rainbowPaletteBlendSteps = {"/forserino/rainbowPaletteBlendSteps", 10};
     
     BoolSetting showJoins = {"/behaviour/showJoins", false};
     BoolSetting showParts = {"/behaviour/showParts", false};

@@ -182,6 +182,13 @@ public:
     static std::vector<RainbowPaletteEntry> parseRainbowPalette(
         const QString &text, bool allowHex, int *skipped = nullptr);
 
+    /// The color `position` messages into a blended palette cycle: each color
+    /// fades into the next one over `stepsPerColor` messages, wrapping around
+    /// at the end. One full cycle is palette.size() * stepsPerColor messages.
+    static QColor blendedPaletteColor(
+        const std::vector<RainbowPaletteEntry> &palette, int stepsPerColor,
+        int position);
+
 private:
     Atomic<QString> lastUserThatWhisperedMe;
 

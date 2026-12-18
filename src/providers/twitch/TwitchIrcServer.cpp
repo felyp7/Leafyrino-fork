@@ -52,6 +52,7 @@
 #include <ranges>
 #include <QRegularExpression>
 #include <algorithm>
+#include <cmath>
 
 using namespace std::chrono_literals;
 
@@ -1072,6 +1073,8 @@ QString describeColorError(const QString &color,
 
 }  // namespace
 
+// The 15 named colors every Twitch user can use, in rainbow order, with
+// approximate display colors for the settings preview.
 const std::vector<RainbowPaletteEntry> &TwitchIrcServer::namedRainbowColors()
 {
     static const std::vector<RainbowPaletteEntry> colors{
@@ -1143,6 +1146,37 @@ std::vector<RainbowPaletteEntry> TwitchIrcServer::parseRainbowPalette(
     return result;
 }
 
+// Color for a blended palette: each color fades (in RGB) into the next one
+// over `stepsPerColor` messages. With stepsPerColor == 1 this is just the
+// palette colors one after another.
+QColor TwitchIrcServer::blendedPaletteColor(
+    const std::vector<RainbowPaletteEntry> &palette, int stepsPerColor,
+    int position)
+{
+    if (palette.empty())
+    {
+        return {};
+    }
+
+    const int size = static_cast<int>(palette.size());
+    stepsPerColor = std::max(1, stepsPerColor);
+    const int total = size * stepsPerColor;
+    position = ((position % total) + total) % total;
+
+    const int segment = position / stepsPerColor;
+    const double t =
+        static_cast<double>(position % stepsPerColor) / stepsPerColor;
+
+    const QColor &from = palette[static_cast<size_t>(segment)].display;
+    const QColor &to = palette[static_cast<size_t>((segment + 1) % size)].display;
+
+    auto mix = [t](int a, int b) {
+        return static_cast<int>(std::lround(a + (b - a) * t));
+    };
+    return QColor(mix(from.red(), to.red()), mix(from.green(), to.green()),
+                  mix(from.blue(), to.blue()));
+}
+
 // Single place that decides how a message (or reply) actually goes out.
 // Replaces the ~8 copies of the helix / "$" / raw / sendMessage block, so
 // send and reply can no longer drift apart.
@@ -1198,25 +1232,44 @@ std::optional<QString> TwitchIrcServer::colorForChannel(
     }
 
     // Custom palette: cycle through the user's own list of colors.
-    // nonPrimeColorsIndex is reused as the position in the list; the named
+    // nonPrimeColorsIndex is reused as the position in the cycle; the named
     // color cycle below is not used while a palette is active.
     // An empty/unusable palette falls through to the normal rainbow.
     if (getSettings()->rainbowCustomPalette)
     {
+        const bool prime = getSettings()->rainbowMessagesPrime.getValue();
         const auto palette = parseRainbowPalette(
-            getSettings()->rainbowPalette.getValue(),
-            getSettings()->rainbowMessagesPrime.getValue());
+            getSettings()->rainbowPalette.getValue(), prime);
 
         if (!palette.empty())
         {
             const int size = static_cast<int>(palette.size());
             int &idx = nonPrimeColorsIndex[channelName];
+
+            // Blending needs arbitrary hex colors, so it only works with
+            // Twitch Prime / Turbo. Without it the plain palette is used.
+            if (prime && getSettings()->rainbowPaletteBlend)
+            {
+                const int steps = std::max(
+                    1, getSettings()->rainbowPaletteBlendSteps.getValue());
+                const int total = size * steps;
+                if (idx < 0 || idx >= total)
+                {
+                    idx = 0;
+                }
+
+                const QString color =
+                    blendedPaletteColor(palette, steps, idx).name();
+                idx = (idx + 1) % total;
+                return color;
+            }
+
             if (idx < 0 || idx >= size)
             {
                 idx = 0;
             }
 
-            const QString color = palette[idx].apiColor;
+            const QString color = palette[static_cast<size_t>(idx)].apiColor;
             idx = (idx + 1) % size;
             return color;
         }

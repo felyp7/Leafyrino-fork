@@ -23,13 +23,13 @@
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <functional>
+#include <vector>
 
 namespace chatterino {
 
 namespace {
 
-/// A slider that doesn't steal the mouse wheel. Without this, scrolling the
-/// settings page with the cursor over a slider would change its value.
 class NoWheelSlider : public QSlider
 {
 public:
@@ -42,7 +42,8 @@ protected:
     }
 };
 
-/// Draws a row of color swatches.
+/// Draws a row of color swatches. With a gap of 0 the swatches touch, which
+/// looks like a smooth gradient.
 class PreviewStrip : public QWidget
 {
 public:
@@ -53,9 +54,10 @@ public:
         this->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     }
 
-    void setColors(std::vector<QColor> colors)
+    void setColors(std::vector<QColor> colors, qreal gap)
     {
         this->colors_ = std::move(colors);
+        this->gap_ = gap;
         this->update();
     }
 
@@ -68,38 +70,39 @@ protected:
         }
 
         QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setRenderHint(QPainter::Antialiasing, this->gap_ > 0);
         painter.setPen(Qt::NoPen);
 
-        const qreal gap = 3;
         const auto count = static_cast<qreal>(this->colors_.size());
-        const qreal w = (this->width() - gap * (count - 1)) / count;
+        const qreal w = (this->width() - this->gap_ * (count - 1)) / count;
+        const qreal radius = this->gap_ > 0 ? 3 : 0;
 
         for (size_t i = 0; i < this->colors_.size(); ++i)
         {
             painter.setBrush(this->colors_[i]);
-            painter.drawRoundedRect(
-                QRectF(static_cast<qreal>(i) * (w + gap), 0, w, this->height()),
-                3, 3);
+            painter.drawRoundedRect(QRectF(static_cast<qreal>(i) * (w + this->gap_),
+                                           0, w, this->height()),
+                                    radius, radius);
         }
     }
 
 private:
     std::vector<QColor> colors_;
+    qreal gap_ = 3;
 };
 
 /// Adds one "label | slider | number | Reset" row to the page.
 ///
-/// The slider and the spin box edit the same setting and stay in sync. The row
-/// is greyed out unless rainbow and true rainbow colors are on and no custom
-/// palette is used (the values only affect the generated hue cycle).
+/// The slider and the spin box edit the same setting and stay in sync.
+/// `isEnabled` decides whether the row is usable; it is re-checked whenever
+/// one of the `dependsOn` settings changes.
 ///
 /// SettingWidget::conditionallyEnabledBy() can't combine conditions (the last
 /// change wins), which is why this does its own enabling.
 QWidget *addSliderRow(GeneralPageView &layout, const QString &labelText,
                       IntSetting &setting, int min, int max, int defaultValue,
-                      BoolSetting &master, BoolSetting &prime,
-                      BoolSetting &customPalette,
+                      std::function<bool()> isEnabled,
+                      const std::vector<BoolSetting *> &dependsOn,
                       pajlada::Signals::SignalHolder &holder)
 {
     auto *row = new QWidget;
@@ -158,25 +161,28 @@ QWidget *addSliderRow(GeneralPageView &layout, const QString &labelText,
                      });
 
     // Grey the row out when it has no effect
-    auto updateEnabled = [row, &master, &prime, &customPalette] {
-        row->setEnabled(master.getValue() && prime.getValue() &&
-                        !customPalette.getValue());
+    auto updateEnabled = [row, isEnabled] {
+        row->setEnabled(isEnabled());
     };
     updateEnabled();
     auto onChange = [updateEnabled](const bool &, const auto &) {
         updateEnabled();
     };
-    master.connect(onChange, holder, false);
-    prime.connect(onChange, holder, false);
-    customPalette.connect(onChange, holder, false);
+    for (auto *dependency : dependsOn)
+    {
+        dependency->connect(onChange, holder, false);
+    }
 
     // Passing keywords makes the row show up in the settings search
     layout.addWidget(row, QStringList{labelText});
     return row;
 }
 
-/// Adds the live preview: a strip with the next 15 colors the current settings
-/// would produce, plus a note if the custom palette has problems.
+/// Adds the live preview: a strip showing what the current settings produce,
+/// plus a note if the custom palette needs attention.
+///
+/// Normally it shows the next 15 colors. With a blended palette it shows one
+/// full cycle (up to 60 steps) as a smooth strip.
 QWidget *addPreviewRow(GeneralPageView &layout,
                        pajlada::Signals::SignalHolder &holder)
 {
@@ -193,23 +199,41 @@ QWidget *addPreviewRow(GeneralPageView &layout,
     box->addWidget(note);
 
     constexpr int COUNT = 15;
+    constexpr int MAX_BLEND_SWATCHES = 60;
 
     auto refresh = [strip, note] {
         auto &s = *getSettings();
         const bool prime = s.rainbowMessagesPrime.getValue();
+        const bool customOn = s.rainbowCustomPalette.getValue();
+        const bool blendWanted = customOn && s.rainbowPaletteBlend.getValue();
+        const bool blendWorks = blendWanted && prime;
 
         std::vector<RainbowPaletteEntry> palette;
         int skipped = 0;
-        if (s.rainbowCustomPalette.getValue())
+        if (customOn)
         {
             palette = TwitchIrcServer::parseRainbowPalette(
                 s.rainbowPalette.getValue(), prime, &skipped);
         }
 
         std::vector<QColor> colors;
-        colors.reserve(COUNT);
+        qreal gap = 3;
 
-        if (!palette.empty())
+        if (!palette.empty() && blendWorks)
+        {
+            const int steps =
+                std::max(1, s.rainbowPaletteBlendSteps.getValue());
+            const int total = static_cast<int>(palette.size()) * steps;
+            const int shown = std::min(total, MAX_BLEND_SWATCHES);
+            colors.reserve(static_cast<size_t>(shown));
+            for (int i = 0; i < shown; ++i)
+            {
+                colors.push_back(TwitchIrcServer::blendedPaletteColor(
+                    palette, steps, i * total / shown));
+            }
+            gap = 0;
+        }
+        else if (!palette.empty())
         {
             for (int i = 0; i < COUNT; ++i)
             {
@@ -239,10 +263,10 @@ QWidget *addPreviewRow(GeneralPageView &layout,
                     named[static_cast<size_t>(i) % named.size()].display);
             }
         }
-        strip->setColors(std::move(colors));
+        strip->setColors(std::move(colors), gap);
 
         QString text;
-        if (s.rainbowCustomPalette.getValue())
+        if (customOn)
         {
             if (palette.empty())
             {
@@ -250,12 +274,34 @@ QWidget *addPreviewRow(GeneralPageView &layout,
                     "No usable colors in the palette, so the normal rainbow "
                     "is used instead.";
             }
-            else if (skipped > 0)
+            else
             {
-                text = QString("%1 palette %2 ignored (unknown name, or a hex "
-                               "color without Twitch Prime or Turbo).")
-                           .arg(skipped)
-                           .arg(skipped == 1 ? "entry was" : "entries were");
+                if (blendWorks)
+                {
+                    const int steps =
+                        std::max(1, s.rainbowPaletteBlendSteps.getValue());
+                    text = QString("One full cycle is %1 messages.")
+                               .arg(static_cast<int>(palette.size()) * steps);
+                }
+                else if (blendWanted)
+                {
+                    text =
+                        "Blending needs true rainbow colors (Twitch Prime or "
+                        "Turbo), so the colors are used without blending.";
+                }
+
+                if (skipped > 0)
+                {
+                    if (!text.isEmpty())
+                    {
+                        text += " ";
+                    }
+                    text += QString("%1 palette %2 ignored (unknown name, or "
+                                    "a hex color without Twitch Prime or "
+                                    "Turbo).")
+                                .arg(skipped)
+                                .arg(skipped == 1 ? "entry was" : "entries were");
+                }
             }
         }
         note->setText(text);
@@ -275,6 +321,8 @@ QWidget *addPreviewRow(GeneralPageView &layout,
     s.rainbowLight.connect(onChange, holder, false);
     s.rainbowCustomPalette.connect(onChange, holder, false);
     s.rainbowPalette.connect(onChange, holder, false);
+    s.rainbowPaletteBlend.connect(onChange, holder, false);
+    s.rainbowPaletteBlendSteps.connect(onChange, holder, false);
 
     layout.addWidget(row, QStringList{"Preview"});
     return row;
@@ -313,9 +361,6 @@ void ForserinoPage::initLayout(GeneralPageView &layout)
     // themselves, so none is written here.
     layout.addTitle("Rainbow username colors");
 
-    // ---------------------------------------------------------------------
-    // General
-    // ---------------------------------------------------------------------
     layout.addSubtitle("General");
 
     // Master switch
@@ -339,30 +384,29 @@ void ForserinoPage::initLayout(GeneralPageView &layout)
         ->conditionallyEnabledBy(s.rainbowMessages)
         ->addTo(layout);
 
-    // ---------------------------------------------------------------------
-    // Colors (sliders). Only used with true rainbow colors and no palette.
-    //
-    // The number after the max is the value "Reset" goes back to (the defaults
-    // from Settings.hpp: speed 10, hue 0, saturation 153, lightness 128).
-    // ---------------------------------------------------------------------
     layout.addSubtitle("Colors");
 
-    addSliderRow(layout, "Speed (hue increase per message)", s.rainbowSpeed, 1,
-                 100, 10, s.rainbowMessages, s.rainbowMessagesPrime,
-                 s.rainbowCustomPalette, this->managedConnections_);
-    addSliderRow(layout, "Starting hue (0-359)", s.rainbowStartingHue, 0, 359,
-                 0, s.rainbowMessages, s.rainbowMessagesPrime,
-                 s.rainbowCustomPalette, this->managedConnections_);
-    addSliderRow(layout, "Saturation (0-255)", s.rainbowSaturation, 0, 255,
-                 153, s.rainbowMessages, s.rainbowMessagesPrime,
-                 s.rainbowCustomPalette, this->managedConnections_);
-    addSliderRow(layout, "Lightness (0-255)", s.rainbowLight, 0, 255, 128,
-                 s.rainbowMessages, s.rainbowMessagesPrime,
-                 s.rainbowCustomPalette, this->managedConnections_);
+    const std::function<bool()> colorSlidersEnabled = [&s] {
+        return s.rainbowMessages.getValue() &&
+               s.rainbowMessagesPrime.getValue() &&
+               !s.rainbowCustomPalette.getValue();
+    };
+    const std::vector<BoolSetting *> colorSliderDeps{
+        &s.rainbowMessages, &s.rainbowMessagesPrime, &s.rainbowCustomPalette};
 
-    // ---------------------------------------------------------------------
-    // Custom palette
-    // ---------------------------------------------------------------------
+    addSliderRow(layout, "Speed (hue increase per message)", s.rainbowSpeed, 1,
+                 100, 10, colorSlidersEnabled, colorSliderDeps,
+                 this->managedConnections_);
+    addSliderRow(layout, "Starting hue (0-359)", s.rainbowStartingHue, 0, 359,
+                 0, colorSlidersEnabled, colorSliderDeps,
+                 this->managedConnections_);
+    addSliderRow(layout, "Saturation (0-255)", s.rainbowSaturation, 0, 255,
+                 153, colorSlidersEnabled, colorSliderDeps,
+                 this->managedConnections_);
+    addSliderRow(layout, "Lightness (0-255)", s.rainbowLight, 0, 255, 128,
+                 colorSlidersEnabled, colorSliderDeps,
+                 this->managedConnections_);
+
     layout.addSubtitle("Custom palette");
 
     SettingWidget::checkbox("Cycle through my own list of colors",
@@ -380,19 +424,30 @@ void ForserinoPage::initLayout(GeneralPageView &layout)
         ->conditionallyEnabledBy(s.rainbowCustomPalette)
         ->addTo(layout);
 
-    // ---------------------------------------------------------------------
-    // Preview
-    // ---------------------------------------------------------------------
+    SettingWidget::checkbox("Blend smoothly between the colors",
+                            s.rainbowPaletteBlend)
+        ->setTooltip(
+            "Fades from each color into the next one instead of jumping. "
+            "Needs true rainbow colors (Twitch Prime or Turbo).")
+        ->conditionallyEnabledBy(s.rainbowCustomPalette)
+        ->addTo(layout);
+
+    const std::function<bool()> blendStepsEnabled = [&s] {
+        return s.rainbowMessages.getValue() &&
+               s.rainbowMessagesPrime.getValue() &&
+               s.rainbowCustomPalette.getValue() &&
+               s.rainbowPaletteBlend.getValue();
+    };
+    const std::vector<BoolSetting *> blendStepsDeps{
+        &s.rainbowMessages, &s.rainbowMessagesPrime, &s.rainbowCustomPalette,
+        &s.rainbowPaletteBlend};
+
+    addSliderRow(layout, "Messages per step (1-100)",
+                 s.rainbowPaletteBlendSteps, 1, 100, 10, blendStepsEnabled,
+                 blendStepsDeps, this->managedConnections_);
     layout.addSubtitle("Preview");
     addPreviewRow(layout, this->managedConnections_);
 
-    // ---------------------------------------------------------------------
-    // Channels
-    //
-    // No QFormLayout here: SettingWidget::addTo(view, formLayout) calls
-    // addRow(label, actionWidget), and for a checkbox those are the same
-    // widget, which pushed those checkboxes into the right-hand column.
-    // ---------------------------------------------------------------------
     layout.addSubtitle("Channels");
 
     SettingWidget::checkbox("Only use rainbow in these channels",
