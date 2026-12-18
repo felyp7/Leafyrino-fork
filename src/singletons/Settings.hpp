@@ -577,6 +577,9 @@ public:
     IntSetting rainbowStartingHue = {"/behaviour/rainbow/startingHue", 0};
     IntSetting rainbowSaturation = {"/behaviour/rainbow/saturation", 153};
     IntSetting rainbowLight = {"/behaviour/rainbow/light", 128};
+    BoolSetting rainbowCustomPalette = {"/forserino/rainbowCustomPalette", false};
+    QStringSetting rainbowPalette = {"/forserino/rainbowPalette",
+    "red, orange_red, golden_rod, green, dodger_blue, blue_violet"};
 
     BoolSetting allowRainbowChannels = {"/misc/allowRainbowChannels", false};
     QStringSetting rainbowChannels = {"/misc/rainbowChannels", "forsen"};
