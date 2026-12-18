@@ -1,6 +1,3 @@
-
-ForserinoPage
- · HPP
 #pragma once
  
 #include "widgets/settingspages/SettingsPage.hpp"

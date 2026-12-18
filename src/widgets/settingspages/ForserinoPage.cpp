@@ -1,4 +1,3 @@
-
 #include "widgets/settingspages/ForserinoPage.hpp"
  
 #include "Application.hpp"
