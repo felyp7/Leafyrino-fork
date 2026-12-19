@@ -249,14 +249,14 @@ TwitchEmoteTier parseTwitchEmoteTier(const QString &tier, bool isSub)
     return TwitchEmoteTier::None;
 }
 
-QStringView tierSuffix(TwitchEmoteTier tier)
+QString tierSuffix(TwitchEmoteTier tier)
 {
     switch (tier)
     {
         case TwitchEmoteTier::Tier2:
-            return u" (Tier 2)";
+            return QStringLiteral(" (Tier 2)");
         case TwitchEmoteTier::Tier3:
-            return u" (Tier 3)";
+            return QStringLiteral(" (Tier 3)");
         case TwitchEmoteTier::Tier1:
         case TwitchEmoteTier::None:
         default:
