@@ -228,6 +228,42 @@ qreal getEmote3xScaleFactor(const EmoteId &id)
     return default3xScaleFactor;
 }
 
+TwitchEmoteTier parseTwitchEmoteTier(const QString &tier, bool isSub)
+{
+    if (!isSub)
+    {
+        return TwitchEmoteTier::None;
+    }
+    if (tier == u"2000")
+    {
+        return TwitchEmoteTier::Tier2;
+    }
+    if (tier == u"3000")
+    {
+        return TwitchEmoteTier::Tier3;
+    }
+    if (tier == u"1000")
+    {
+        return TwitchEmoteTier::Tier1;
+    }
+    return TwitchEmoteTier::None;
+}
+
+QStringView tierSuffix(TwitchEmoteTier tier)
+{
+    switch (tier)
+    {
+        case TwitchEmoteTier::Tier2:
+            return u" (Tier 2)";
+        case TwitchEmoteTier::Tier3:
+            return u" (Tier 3)";
+        case TwitchEmoteTier::Tier1:
+        case TwitchEmoteTier::None:
+        default:
+            return {};
+    }
+}
+
 }  // namespace
 
 namespace chatterino {
@@ -245,7 +281,7 @@ QString TwitchEmoteSet::title() const
         return this->owner->name + " (Bits)";
     }
 
-    return this->owner->name;
+    return this->owner->name + tierSuffix(this->tier);
 }
 
 QString TwitchEmotes::cleanUpEmoteCode(const QString &dirtyEmoteCode)
@@ -257,8 +293,7 @@ QString TwitchEmotes::cleanUpEmoteCode(const QString &dirtyEmoteCode)
         {"[oO](_|\\.)[oO]", "O_o"}, {R"(\&gt\;\()", ">("},
         {"\\&lt\\;3", "<3"},        {"\\:-?(o|O)", ":O"},
         {"\\:-?(p|P)", ":P"},       {R"(\:-?[\\/])", ":/"},
-        {"\\:-?[z|Z|\\|]", ":Z"},   {"\\:-?\\(", ":("},
-        {"\\:-?\\)", ":)"},         {"\\:-?D", ":D"},
+        {"\\:-?[z|Z|\\|]", ":Z"},   {"\\:-?\\(", ":("}, {"\\:-?\\)", ":)"},         {"\\:-?D", ":D"},
         {"\\;-?(p|P)", ";P"},       {"\\;-?\\)", ";)"},
         {"R-?\\)", "R)"},           {"B-?\\)", "B)"},
     };
@@ -308,6 +343,7 @@ TwitchEmoteSetMeta getTwitchEmoteSetMeta(const HelixChannelEmote &emote)
         !(emote.ownerID.isEmpty() && emote.setID.isEmpty());
     bool isBits = emote.type == u"bitstier";
     bool isSubLike = isSub || isBits;
+    auto tier = parseTwitchEmoteTier(emote.tier, emote.type == u"subscriptions");
 
     auto actualSetID = [&]() -> QString {
         if (!isSub && !isBits)
@@ -320,6 +356,12 @@ TwitchEmoteSetMeta getTwitchEmoteSetMeta(const HelixChannelEmote &emote)
             return TWITCH_BIT_EMOTE_SET_PREFIX % emote.ownerID;
         }
 
+        if (tier == TwitchEmoteTier::Tier2 || tier == TwitchEmoteTier::Tier3)
+        {
+            return TWITCH_SUB_EMOTE_SET_PREFIX % emote.ownerID % u"-t" %
+                   emote.tier;
+        }
+
         return TWITCH_SUB_EMOTE_SET_PREFIX % emote.ownerID;
     }();
 
@@ -327,6 +369,7 @@ TwitchEmoteSetMeta getTwitchEmoteSetMeta(const HelixChannelEmote &emote)
         .setID = actualSetID,
         .isBits = isBits,
         .isSubLike = isSubLike,
+        .tier = tier,
     };
 }
 

@@ -105,6 +105,16 @@ bool TwitchAccount::setOAuthToken(const QString &newOAuthToken)
     return true;
 }
 
+bool TwitchAccount::setUserName(const QString &newUserName)
+{
+    if (this->userName_.compare(newUserName, Qt::CaseInsensitive) == 0)
+    {
+        return false;
+    }
+    this->userName_ = newUserName;
+    return true;
+}
+
 bool TwitchAccount::isAnon() const
 {
     return this->isAnon_;
@@ -210,12 +220,12 @@ void TwitchAccount::unblockUser(const QString &userId, const QString &userLogin,
         [this, userId, userLogin, onSuccess = std::move(onSuccess)] {
             assertInGuiThread();
 
-            TwitchUser ignoredUser;
-            ignoredUser.id = userId;
-            ignoredUser.name = userLogin;
-            this->ignores_.erase(ignoredUser);
-            this->ignoresUserIds_.erase(ignoredUser.id);
-            this->ignoresUserLogins_.erase(ignoredUser.name);
+            TwitchUser blockedUser;
+            blockedUser.id = userId;
+            blockedUser.name = userLogin;
+            this->ignores_.erase(blockedUser);
+            this->ignoresUserIds_.erase(blockedUser.id);
+            this->ignoresUserLogins_.erase(blockedUser.name);
             onSuccess();
         },
         std::move(onFailure));
@@ -507,6 +517,7 @@ void TwitchAccount::reloadEmotes(void *caller)
                                     .emotes = {},
                                     .isBits = meta.isBits,
                                     .isSubLike = meta.isSubLike,
+                                    .tier = meta.tier,
                                 })
                       .first;
         }

@@ -39,6 +39,13 @@ struct CheerEmoteSet {
     std::vector<CheerEmote> cheerEmotes;
 };
 
+enum class TwitchEmoteTier {
+    None,
+    Tier1,
+    Tier2,
+    Tier3,
+};
+
 struct TwitchEmoteSet {
     std::shared_ptr<TwitchUser> owner;
 
@@ -47,6 +54,8 @@ struct TwitchEmoteSet {
     bool isBits = false;
 
     bool isSubLike = false;
+
+    TwitchEmoteTier tier = TwitchEmoteTier::None;
 
     QString title() const;
 };
@@ -63,6 +72,8 @@ struct TwitchEmoteSetMeta {
     bool isBits = false;
 
     bool isSubLike = false;
+
+    TwitchEmoteTier tier = TwitchEmoteTier::None;
 };
 
 TwitchEmoteSetMeta getTwitchEmoteSetMeta(const HelixChannelEmote &emote);
