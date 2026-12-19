@@ -1072,9 +1072,6 @@ QString describeColorError(const QString &color,
 }
 
 }  // namespace
-
-// The 15 named colors every Twitch user can use, in rainbow order, with
-// approximate display colors for the settings preview.
 const std::vector<RainbowPaletteEntry> &TwitchIrcServer::namedRainbowColors()
 {
     static const std::vector<RainbowPaletteEntry> colors{
@@ -1090,10 +1087,7 @@ const std::vector<RainbowPaletteEntry> &TwitchIrcServer::namedRainbowColors()
     return colors;
 }
 
-// Turns "red, #ff8800, dodger_blue" into a list of usable colors.
-// Named Twitch colors always work. Hex colors (and other CSS color names) are
-// only accepted when `allowHex` is true (Twitch Prime / Turbo). Everything
-// else is skipped and counted in `skipped`.
+// hex colors need prime/turbo, entries we can't use are counted in skipped
 std::vector<RainbowPaletteEntry> TwitchIrcServer::parseRainbowPalette(
     const QString &text, bool allowHex, int *skipped)
 {
@@ -1146,9 +1140,7 @@ std::vector<RainbowPaletteEntry> TwitchIrcServer::parseRainbowPalette(
     return result;
 }
 
-// Color for a blended palette: each color fades (in RGB) into the next one
-// over `stepsPerColor` messages. With stepsPerColor == 1 this is just the
-// palette colors one after another.
+// fades each color into the next one over stepsPerColor messages
 QColor TwitchIrcServer::blendedPaletteColor(
     const std::vector<RainbowPaletteEntry> &palette, int stepsPerColor,
     int position)
@@ -1177,9 +1169,6 @@ QColor TwitchIrcServer::blendedPaletteColor(
                   mix(from.blue(), to.blue()));
 }
 
-// Single place that decides how a message (or reply) actually goes out.
-// Replaces the ~8 copies of the helix / "$" / raw / sendMessage block, so
-// send and reply can no longer drift apart.
 void TwitchIrcServer::dispatchMessage(
     const std::shared_ptr<TwitchChannel> &channel, const QString &message,
     const QString &replyId)
@@ -1207,16 +1196,12 @@ void TwitchIrcServer::dispatchMessage(
         return;
     }
 
-    // Reply over IRC. For "$" channels this mirrors the non-reply behaviour
-    // (no '#' prefix) - adjust if "$" channels need something different.
+    // "$" channels have no '#'
     const QString target = isDollarChannel ? name.mid(1) : "#" + name;
     this->sendRawMessage("@reply-parent-msg-id=" + replyId + " PRIVMSG " +
                          target + " :" + message);
 }
 
-// Decides which color (if any) should be applied for this channel.
-// The rainbow state is only advanced if the channel actually uses rainbow,
-// so messages in non-rainbow channels no longer step the cycle.
 std::optional<QString> TwitchIrcServer::colorForChannel(
     const QString &channelName)
 {
@@ -1228,13 +1213,10 @@ std::optional<QString> TwitchIrcServer::colorForChannel(
         {
             return QString(getSettings()->defaultColor);
         }
-        return std::nullopt;  // don't touch the color
+        return std::nullopt;
     }
 
-    // Custom palette: cycle through the user's own list of colors.
-    // nonPrimeColorsIndex is reused as the position in the cycle; the named
-    // color cycle below is not used while a palette is active.
-    // An empty/unusable palette falls through to the normal rainbow.
+    // nonPrimeColorsIndex doubles as the palette position
     if (getSettings()->rainbowCustomPalette)
     {
         const bool prime = getSettings()->rainbowMessagesPrime.getValue();
@@ -1246,8 +1228,7 @@ std::optional<QString> TwitchIrcServer::colorForChannel(
             const int size = static_cast<int>(palette.size());
             int &idx = nonPrimeColorsIndex[channelName];
 
-            // Blending needs arbitrary hex colors, so it only works with
-            // Twitch Prime / Turbo. Without it the plain palette is used.
+            // blending needs hex colors, so prime only
             if (prime && getSettings()->rainbowPaletteBlend)
             {
                 const int steps = std::max(
@@ -1299,8 +1280,6 @@ std::optional<QString> TwitchIrcServer::colorForChannel(
     }
     else
     {
-        // Cycles through all 15 named colors. (This also fixes the old
-        // off-by-one that skipped "firebrick", and adds "coral" and "green".)
         const auto &named = namedRainbowColors();
         const int size = static_cast<int>(named.size());
 
@@ -1317,12 +1296,8 @@ std::optional<QString> TwitchIrcServer::colorForChannel(
     return color;
 }
 
-// Changes the chat color and sends the message.
-//   sendFirst == true:  message goes out immediately, color is applied for
-//                       the *next* message. The error callback only reports
-//                       the error, it does NOT resend.
-//   sendFirst == false: color is applied first, message goes out once the
-//                       request finished (success or failure).
+// sendFirst: send now, the color applies to the next message.
+// otherwise: change the color, then send.
 void TwitchIrcServer::sendWithColor(
     const std::shared_ptr<TwitchChannel> &channel, const QString &message,
     const QString &replyId, const QString &color, bool sendFirst)
@@ -1371,7 +1346,6 @@ void TwitchIrcServer::onMessageSendRequested(
         auto color = this->colorForChannel(channel->getName());
         if (!color)
         {
-            // Rainbow is not active for this channel: send as-is.
             this->dispatchMessage(channel, message, {});
             sent = true;
             return;
